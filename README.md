@@ -115,6 +115,11 @@ Desktop MCP hosts (Claude Desktop, Cursor, VS Code, Windsurf, Claude Code) launc
 
 **Published package:** pin the version with `npx -y orca-mcp@0.3.6`. Prefer the [container image](#container-ghcr) for long-lived or privileged hosts.
 
+> **Checkout only for now:** `--doctor`, `--init-keychain`, the Keychain store signer
+> (`ORCA_BRIDGE_STORE_SIGNER=keychain`) and the stdio hardening described under
+> Claude Desktop below are **not** in the published `orca-mcp@0.3.6`. Use a local
+> checkout of `main` until the next release ships them, then pin that version.
+
 ### Standard config (local checkout)
 
 ```json
@@ -167,6 +172,9 @@ Edit the desktop config and restart Claude Desktop:
 
 - macOS: `~/Library/Application Support/Claude/claude_desktop_config.json`
 - Windows: `%APPDATA%\Claude\claude_desktop_config.json`
+
+These steps need a **local checkout** (see the note above): the published
+0.3.6 package has no `--doctor`, `--init-keychain` or Keychain signer.
 
 Claude Desktop launches servers with launchd's minimal `PATH`
 (`/usr/bin:/bin:/usr/sbin:/sbin`), and restarts them on every app launch. On

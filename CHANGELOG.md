@@ -55,6 +55,45 @@
 - README: `status,dispatch` means no admin-tier CLI forms (not "no `cli`");
   version pins updated to 0.3.6.
 
+### Fixed (second review of the stdio hardening)
+
+- Lock files: a lock is taken atomically (write a private temp file, then
+  hard-link it into place) and records pid, host and boot time. A lock is
+  reclaimed only when its holder is provably dead on this host (dead pid or
+  an earlier boot); age alone never makes a lock stale. Reclaim and release
+  remove a lock only if it still holds the token that was checked.
+- Signed stores: a store that exists but fails to verify is left untouched;
+  `updateSignedJsonFile` no longer calls the mutator or writes over it.
+  A failed seq commit after the envelope write is reported as
+  `commit-incomplete`, not success. The temp file and directory are fsynced.
+- Ownership merge: only the rows a call changed are merged. A durable row
+  always wins; a row with a different identity (client, terminal, run, task)
+  is logged as a conflict, and a released row never turns back into running.
+- Keychain seq counters are scoped by store directory, so migrating one
+  `--home` cannot invalidate another home's envelopes. Seq digests must be
+  64 hex characters.
+- Sender pins: no "sole pin" fallback; sender resolution is serialized across
+  processes with a per-client lock file in `HOME`.
+- stdio cancel: a request cancelled while queued or waiting for a lock does
+  not start its mutation or sender discovery. Mailbox calls run detached from
+  cancel; a cancelled caller's batch is kept in
+  `<audit dir>/mailbox-redelivery.json` (0600, shared across processes) and
+  the redelivery key includes the `types` filter. A call that carries an ack
+  is never answered from the stash.
+- stdio loop: an id-less `tools/call` (or any id-less non-notification) is
+  ignored instead of running outside the limit; a pre-cancelled request never
+  takes a slot; progress starts while queued; a slot is held until the
+  response is flushed; `ping` with an in-flight id is rejected; EPIPE drains
+  without counting as a second signal.
+- `--doctor`: runs before any store is read or written; never reports
+  Orca's own `error.code` (only Node launch codes); in socket mode it only
+  connects and never signs; in keychain mode it checks the live seq file
+  read-only. The bridge and `--doctor` share one health decision.
+- A relative `ORCA_CLI_COMMAND` with a directory part is resolved against the
+  start directory once at startup.
+- README: `--doctor`, `--init-keychain`, the Keychain signer and the stdio
+  hardening are marked checkout-only until the release after 0.3.6.
+
 
 ## 0.3.6 — 2026-08-15
 
