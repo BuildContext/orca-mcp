@@ -24,6 +24,37 @@
     shorten/shrink the built-in limits).
   - `health` reports `orcaBinarySource`.
 
+### Fixed (review of the stdio hardening)
+
+- npm package: `lib/await-summary.mjs` was missing from `files`, so a
+  published tarball could not start. A test now walks the import graph from
+  `server.mjs` and the shipped scripts, and `preflight-release.sh` starts
+  `--version` from the packed tarball.
+- Signed stores: the seq counter is committed only after the envelope is
+  written (atomically), writers across processes are serialized with lock
+  files, and ownership/pin writes merge the latest verified store instead of
+  overwriting another process's bindings.
+- Keychain signer: errors never include `security` argv (the key); only
+  "item not found" counts as missing; lookup and `--init-keychain` name the
+  same Keychain (`ORCA_BRIDGE_KEYCHAIN_PATH`); a damaged seq file fails closed.
+  `migrate-store-signatures` resolves the signer exactly like the runtime.
+- stdio cancel: mutations are no longer killed mid-flight; mail taken by a
+  cancelled `await`/`check` is returned on the next identical call
+  (`redelivered: true`); a cancelled runtime probe is not cached; sender
+  resolution is serialized.
+- stdio loop: bounded concurrency (`ORCA_BRIDGE_STDIO_MAX_ACTIVE`,
+  `ORCA_BRIDGE_STDIO_MAX_QUEUED`), duplicate in-flight ids rejected, stdout
+  flushed before exit, EPIPE handled, a second SIGINT/SIGTERM escalates a
+  drain, progress interval clamped to 1 h.
+- `--doctor`: uses the bridge's own launch options and envelope rule
+  (exit 0 with `{"ok":false}` fails), tells a launch failure from an unhealthy
+  runtime, prints only allowlisted categories/codes (never child output), and
+  probes the signer with an in-memory counter so nothing is written.
+- macOS: only absolute `PATH` entries are used to find `orca` and in the
+  child `PATH`.
+- README: `status,dispatch` means no admin-tier CLI forms (not "no `cli`");
+  version pins updated to 0.3.6.
+
 
 ## 0.3.6 — 2026-08-15
 

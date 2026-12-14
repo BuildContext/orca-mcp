@@ -74,16 +74,21 @@ import {
   resolveCliPolicyConfig,
 } from './lib/cli-policy.mjs';
 import { createToolsetGate } from './lib/toolsets.mjs';
+import { createRedeliveryStash, mailboxKey, hasMailboxDelivery } from './lib/redelivery.mjs';
 import { resolveOrcaBinary, buildChildPath } from './lib/host-paths.mjs';
 import { resolveAwaitWindow, resolveMaxOutputChars } from './lib/limits.mjs';
 import { resolveBridgeStoreSigner, initKeychainKey, keychainCoords } from './lib/keychain-signer.mjs';
 import { runDoctor, formatDoctorSummary } from './lib/doctor.mjs';
+import { findEnvelopeBody, classifyStatusRun } from './lib/envelope.mjs';
 import {
   classifyStdioMessage,
   requestKey,
   progressTokenFor,
   progressNotification,
   resolveStdioProgressMs,
+  resolveStdioConcurrency,
+  createConcurrencyLimiter,
+  StdioBusyError,
 } from './lib/stdio-session.mjs';
 import {
   buildCoordinatorGuide,
@@ -132,11 +137,13 @@ import {
   resolveRepoOwnership,
   listOwnedTerminalHandles,
   applyOwnershipListRedaction,
+  mergeOwnershipBindings,
 } from './lib/state-ownership.mjs';
 import {
   readSignedJsonFile,
-  writeSignedJsonFile,
+  updateSignedJsonFile,
   SIGNED_STORE_MISSING,
+  createMemorySeqStore,
 } from './lib/store-signer.mjs';
 import { executeReleaseWorker } from './lib/release-worker.mjs';
 import {
@@ -166,7 +173,6 @@ import { summarizeMessages, nextStepForAwait, REJECTED_WORKER_DONE } from './lib
 import {
   planAwaitBindAndAck,
   decideStaleAckAction,
-  withAbortableLock,
   bindHttpRequestAbort,
 } from './lib/await-lifecycle.mjs';
 import { hardenIsolatedWorktree, inferExpectedGitdir } from './lib/worktree-acl.mjs';
@@ -481,29 +487,27 @@ async function persistSenderPin(clientKey, { handle, title, source } = {}) {
     console.error('WARN: cannot persist sender pin: store signer unavailable');
     return;
   }
-  // Read-merge current signed store; reject unsigned so a forged base cannot be extended.
-  let all = {};
-  try {
-    const existing = await readSignedJsonFile(SENDER_PIN_STORE, storeSigner);
-    if (existing.ok && existing.payload && typeof existing.payload === 'object' && !Array.isArray(existing.payload)) {
-      all = { ...existing.payload };
-    } else if (existing.reason && existing.reason !== SIGNED_STORE_MISSING) {
-      console.error(
-        `WARN: sender pin store unreadable for merge (${existing.reason}); writing sole pin for ${clientKey}`,
-      );
-      all = {};
-    }
-  } catch {
-    all = {};
-  }
-  all[clientKey] = {
+  // Read-merge-write under the store lock (other bridge processes share it);
+  // reject unsigned so a forged base cannot be extended.
+  const pin = {
     handle: String(handle),
     title: title || null,
     source: source || null,
     at: new Date().toISOString(),
   };
   try {
-    const res = await writeSignedJsonFile(SENDER_PIN_STORE, all, storeSigner);
+    const res = await updateSignedJsonFile(SENDER_PIN_STORE, storeSigner, (existing) => {
+      let all = {};
+      if (existing.ok && existing.payload && typeof existing.payload === 'object' && !Array.isArray(existing.payload)) {
+        all = { ...existing.payload };
+      } else if (existing.reason && existing.reason !== SIGNED_STORE_MISSING) {
+        console.error(
+          `WARN: sender pin store unreadable for merge (${existing.reason}); writing sole pin for ${clientKey}`,
+        );
+      }
+      all[clientKey] = pin;
+      return all;
+    });
     if (!res.ok) {
       console.error(
         `WARN: cannot persist sender pin (${res.reason}${res.error ? `: ${res.error}` : ''})`,
@@ -540,12 +544,17 @@ async function persistOwnershipBindings() {
     if (!fs.existsSync(AUDIT_DIR)) {
       fs.mkdirSync(AUDIT_DIR, { recursive: true, mode: 0o700 });
     }
-    const payload = {
+    // Merge into the latest verified durable state under the store lock, so a
+    // second bridge process (Desktop + Claude Code) never drops bindings it
+    // does not hold in memory. Owners are first-writer-wins, as in bindOwner.
+    const res = await updateSignedJsonFile(OWNERSHIP_STORE, storeSigner, (existing) => ({
       version: 1,
       updatedAt: new Date().toISOString(),
-      bindings: dispatchRegistry.listOwnershipBindings(),
-    };
-    const res = await writeSignedJsonFile(OWNERSHIP_STORE, payload, storeSigner);
+      bindings: mergeOwnershipBindings(
+        existing.ok ? existing.payload : null,
+        dispatchRegistry.listOwnershipBindings(),
+      ),
+    }));
     if (!res.ok) {
       console.error(
         `WARN: cannot persist dispatch ownership (${res.reason}${res.error ? `: ${res.error}` : ''})`,
@@ -749,10 +758,13 @@ if (process.argv.includes('--doctor')) {
     platform: process.platform,
     tokenLength: (process.env.ORCA_BRIDGE_TOKEN || '').length,
     orca: ORCA_BINARY,
-    execFile,
+    // Same launch options (cwd, env, buffer) and envelope rule as the live bridge.
+    runStatus: () => runOrca(['status', '--json'], { timeoutMs: 15_000, signal: null }),
+    classify: classifyStatusRun,
     childEnv: ORCA_CHILD_ENV,
     pathEnv: process.env.PATH,
-    signerResolution: STORE_SIGNER_RESOLUTION,
+    // A memory seq store: the probe must not leave a doctor entry in the seq file.
+    signerResolution: resolveBridgeStoreSigner(process.env, { keychain: { seq: createMemorySeqStore() } }),
     toolsets: TOOLSET_GATE.enabledList,
   });
   process.stdout.write(JSON.stringify(report, null, 2) + '\n');
@@ -891,7 +903,7 @@ async function runOrca(args, { timeoutMs = DEFAULT_TIMEOUT_MS, cwd, signal = cur
       timeout: Math.min(timeoutMs, MAX_TIMEOUT_MS),
       maxBuffer: MAX_BUFFER,
       cwd: cwd || process.env.HOME,
-      signal,
+      ...(signal ? { signal } : {}),
       ...(ORCA_CHILD_ENV ? { env: ORCA_CHILD_ENV } : {}),
     });
     return { code: 0, stdout: stdout || '', stderr: stderr || '' };
@@ -908,20 +920,7 @@ async function runOrca(args, { timeoutMs = DEFAULT_TIMEOUT_MS, cwd, signal = cur
   }
 }
 
-// --- Parse --json envelope (adapted from orca_terminal.mjs) -----------------
-function findEnvelopeBody(stdout) {
-  const whole = String(stdout).trim();
-  if (!whole) return null;
-  const candidates = [whole, ...whole.split('\n').map((l) => l.trim()).reverse()];
-  for (const candidate of candidates) {
-    if (!candidate.startsWith('{')) continue;
-    try {
-      const parsed = JSON.parse(candidate);
-      if (parsed && typeof parsed === 'object') return parsed;
-    } catch { /* not an envelope — try previous candidate */ }
-  }
-  return null;
-}
+// --- Parse --json envelope: lib/envelope.mjs (shared with --doctor) ---------
 
 function tail(s) {
   const str = String(s || '');
@@ -1008,6 +1007,11 @@ function applyCliOwnershipRedaction(described, _args, ownedHandles) {
  * Uses TTL cache so waves do not re-probe every call.
  * Throws RuntimeGuardError with code/reason/recovery.
  */
+/** True when a runOrca result ended because the request signal aborted it. */
+function probeWasCancelled(run) {
+  return run?.spawnError === 'ABORT_ERR' || currentRequestSignal()?.aborted === true;
+}
+
 async function ensureRuntimeReady({ force = false } = {}) {
   // Bridge process version is local — always check, no I/O.
   assertRuntimeReady({ version: VERSION, minVersion: MIN_BRIDGE_VERSION });
@@ -1021,6 +1025,12 @@ async function ensureRuntimeReady({ force = false } = {}) {
   }
 
   const run = await runOrca(['status', '--json'], { timeoutMs: 15_000 });
+  if (probeWasCancelled(run)) {
+    // The caller went away: this says nothing about the runtime. Never cache it.
+    const err = new Error('request cancelled');
+    err.name = 'AbortError';
+    throw err;
+  }
   const probe = describeRun(run, true);
   // Cache both success and failure briefly so a dead runtime does not stampede.
   runtimeProbeCache.set(probe);
@@ -1198,7 +1208,20 @@ function staleFromDescribed(described, ackId) {
  * create a second tab mid-wave and fence task-create (regression on 0.2.11).
  * Order: trust pin → revalidate pin → env → title best-effort → create once.
  */
-async function resolveSenderTerminal({ force = false } = {}) {
+const withSenderResolveLock = createSerialLockMap();
+
+/**
+ * Sender resolution can create a coordinator tab and persist its pin, and it
+ * is reached from health (no orch lock) as well as from orch actions. One
+ * resolution per client at a time, detached from the caller's cancel, so two
+ * cold calls never create two tabs and a cancel never strands a half-made one.
+ */
+async function resolveSenderTerminal(opts = {}) {
+  return withSenderResolveLock(currentClientKey(), () =>
+    runDetachedFromCancel(() => resolveSenderTerminalUnshared(opts)));
+}
+
+async function resolveSenderTerminalUnshared({ force = false } = {}) {
   const clientKey = currentClientKey();
   const clientTitle = senderTitleForClient(SENDER_TERMINAL_TITLE, clientKey);
   const cached = senderCaches.get(clientKey);
@@ -2717,8 +2740,9 @@ function pickArgs(args = {}) {
 async function healthPayload({ verbose = false } = {}) {
   const probeRun = await runOrca(['status', '--json'], { timeoutMs: 15_000 });
   const probe = describeRun(probeRun, true);
-  // Keep lazy gate warm so the next dispatch/await skips a probe within TTL.
-  runtimeProbeCache.set(probe);
+  // Keep lazy gate warm so the next dispatch/await skips a probe within TTL —
+  // unless the probe was cut short by a cancel, which says nothing about Orca.
+  if (!probeWasCancelled(probeRun)) runtimeProbeCache.set(probe);
   const versionOk = versionGte(VERSION, MIN_BRIDGE_VERSION);
   let sender = null;
   try {
@@ -2860,14 +2884,45 @@ async function callTool(name, args = {}) {
   const needsOrchLock = op === 'dispatch' || op === 'await' || op === 'release' || op === 'check'
     || (op === 'cli' && Array.isArray(a.args) && a.args[0] === 'orchestration');
   if (needsOrchLock) {
-    return withAbortableLock(
-      withClientOrchLock,
-      currentClientKey(),
-      currentRequestSignal(),
-      () => callToolUnlocked(op, a),
-    );
+    const clientKey = currentClientKey();
+    if (op === 'await' || op === 'check') {
+      // Cancellation kills the CLI child (request signal), but the lock is held
+      // until the call has settled, and a batch the CLI already returned is
+      // kept for this client's next call instead of being dropped with the
+      // suppressed response (newer Orca marks a returned batch handled).
+      return withClientOrchLock(clientKey, () => mailboxCallWithRedelivery(op, a, clientKey));
+    }
+    // dispatch / release / orchestration cli are mutations: a cancel must not
+    // stop them half way (a created terminal without its ownership bind, or
+    // bookkeeping racing the next mutation). They run to completion under the
+    // lock, detached from the request signal; only the response is dropped.
+    return withClientOrchLock(clientKey, () => runDetachedFromCancel(() => callToolUnlocked(op, a)));
   }
   return callToolUnlocked(op, a);
+}
+
+const mailboxRedelivery = createRedeliveryStash();
+
+async function mailboxCallWithRedelivery(op, a, clientKey) {
+  const key = mailboxKey(op, clientKey, a);
+  const pending = mailboxRedelivery.take(key);
+  if (pending) {
+    log(`redelivering a ${op} batch the caller cancelled (${key})`);
+    return { ...pending, redelivered: true };
+  }
+  const result = await callToolUnlocked(op, a);
+  if (key && currentRequestSignal()?.aborted && hasMailboxDelivery(result)) {
+    mailboxRedelivery.put(key, result);
+    log(`kept a cancelled ${op} batch for re-delivery (${key})`);
+  }
+  return result;
+}
+
+/** Run fn in the current request context but without its abort signal. */
+function runDetachedFromCancel(fn) {
+  const store = requestContext.getStore();
+  if (!store?.signal) return fn();
+  return requestContext.run({ ...store, signal: undefined }, fn);
 }
 
 async function callToolUnlocked(op, a) {
@@ -3725,9 +3780,29 @@ function logStateOwnershipWarnings() {
  * Auth is env-only (ORCA_BRIDGE_TOKEN already required at boot). No OAuth browser flow.
  * Shared handleRpc / callTool — identical tool surface to HTTP mode.
  */
+let stdoutClosed = false;
+let stdoutPendingWrites = 0;
+/** @type {(() => void)[]} */
+let stdoutDrainWaiters = [];
+
 function writeStdioMessage(msg) {
+  if (stdoutClosed) return;
   // Compact single-line JSON; embedded newlines in string values are escaped.
-  process.stdout.write(JSON.stringify(msg) + '\n');
+  stdoutPendingWrites += 1;
+  process.stdout.write(JSON.stringify(msg) + '\n', () => {
+    stdoutPendingWrites -= 1;
+    if (stdoutPendingWrites === 0) {
+      const waiters = stdoutDrainWaiters;
+      stdoutDrainWaiters = [];
+      for (const w of waiters) w();
+    }
+  });
+}
+
+/** Resolves once every response handed to stdout has been flushed (or stdout closed). */
+function stdoutFlushed() {
+  if (stdoutPendingWrites === 0 || stdoutClosed) return Promise.resolve();
+  return new Promise((resolve) => stdoutDrainWaiters.push(resolve));
 }
 
 function startStdioServer() {
@@ -3742,16 +3817,52 @@ function startStdioServer() {
   /** @type {Map<string, { controller: AbortController, promise: Promise<void> }>} */
   const inflight = new Map();
 
+  const concurrency = resolveStdioConcurrency(process.env);
+  const limiter = createConcurrencyLimiter(concurrency);
+  let aborting = false;
+
+  const abortInflight = (reason) => {
+    if (aborting) return;
+    aborting = true;
+    for (const { controller } of inflight.values()) controller.abort(new Error(`shutdown: ${reason}`));
+  };
+
+  // EOF drains gracefully; a later SIGINT/SIGTERM escalates the same drain to
+  // an abort (reads are killed; mutations, which ignore cancel, still finish).
+  // A further signal while already aborting exits at once, so a host can
+  // always stop the bridge even behind a long mutation.
   const shutdown = (reason, { abort = false } = {}) => {
-    if (shuttingDown) return;
+    if (abort && aborting) {
+      log(`stdio forced exit (${reason}) inflight=${inflight.size}`);
+      const timer = setTimeout(() => process.exit(1), 1_000);
+      timer.unref?.();
+      stdoutFlushed().finally(() => process.exit(1));
+      return;
+    }
+    if (abort) abortInflight(reason);
+    if (shuttingDown) {
+      if (abort) log(`stdio shutdown escalated (${reason}) inflight=${inflight.size}`);
+      return;
+    }
     shuttingDown = true;
     log(`stdio shutdown (${reason}) inflight=${inflight.size}`);
     try { rl.close(); } catch { /* already closed */ }
-    if (abort) for (const { controller } of inflight.values()) controller.abort(new Error(`shutdown: ${reason}`));
-    // Drain in-flight RPC before exit so the last responses are not dropped.
+    // Drain in-flight RPC and flush their responses before exit, so a client
+    // that closed stdin after its last request still gets whole NDJSON lines.
     Promise.allSettled([...inflight.values()].map((x) => x.promise))
+      .then(() => stdoutFlushed())
       .finally(() => process.exit(0));
   };
+
+  process.stdout.on('error', (e) => {
+    // Reader went away (EPIPE): nothing can be delivered any more.
+    stdoutClosed = true;
+    const waiters = stdoutDrainWaiters;
+    stdoutDrainWaiters = [];
+    for (const w of waiters) w();
+    log(`stdio stdout error (${e?.code || e?.message || e}); stopping`);
+    shutdown('stdout-closed', { abort: true });
+  });
 
   const rl = createInterface({
     input: process.stdin,
@@ -3828,16 +3939,36 @@ function startStdioServer() {
 
     const controller = new AbortController();
     const key = kind === 'request' ? requestKey(msg.id) : null;
+    if (key && inflight.has(key)) {
+      // JSON-RPC ids must be unique while in flight. Keep tracking (and the
+      // cancel target) on the original; answer with id null so the client
+      // cannot mistake this error for the original request's response.
+      log(`WARN: rejected duplicate in-flight request id ${msg.id}`);
+      writeStdioMessage(rpcError(null, -32600, `duplicate in-flight request id ${JSON.stringify(msg.id)}`));
+      return;
+    }
+    // A request cancelled while waiting for initialize or a free slot never
+    // starts (mutations would otherwise run detached from that cancel).
+    const startRequest = () => (controller.signal.aborted
+      ? Promise.resolve()
+      : runRequest(msg, controller));
     let promise;
     if (msg.method === 'initialize') {
-      promise = initGate.then(() => runRequest(msg, controller));
+      promise = initGate.then(startRequest);
       initGate = promise.catch(() => {});
+    } else if (kind === 'request') {
+      promise = initGate.then(() => limiter.run(startRequest, controller.signal)).catch((e) => {
+        if (e instanceof StdioBusyError) {
+          writeStdioMessage(rpcError(msg.id, -32000, e.message));
+          return;
+        }
+        if (!controller.signal.aborted) throw e;
+      });
     } else {
-      promise = initGate.then(() => runRequest(msg, controller));
+      promise = initGate.then(startRequest);
     }
     const settled = promise.catch((e) => log(`stdio chain ERROR ${e?.message || e}`));
     const entryKey = key || `notification:${Math.random()}`;
-    if (key && inflight.has(key)) log(`WARN: duplicate in-flight request id ${msg.id}`);
     inflight.set(entryKey, { controller, promise: settled });
     settled.finally(() => {
       if (inflight.get(entryKey)?.promise === settled) inflight.delete(entryKey);
@@ -3852,6 +3983,7 @@ function startStdioServer() {
   log(`orca-bridge v${VERSION} stdio mode (protocol ${PROTOCOL_TARGET})`);
   log(`orca binary: ${orcaBinary()} (${ORCA_BINARY.source}) | auth=ORCA_BRIDGE_TOKEN (env)`);
   log(`store signer: ${STORE_SIGNER_RESOLUTION.mode}${storeSigner ? '' : ' (unavailable)'}`);
+  log(`stdio concurrency: ${concurrency.maxActive} active, ${concurrency.maxQueued} queued`);
   log(`toolsets: [${TOOLSET_GATE.enabledList.join(',')}] source=${TOOLSET_GATE.source}` +
     (TOOLSET_GATE.readOnly ? ' read-only' : ''));
   logStateOwnershipWarnings();

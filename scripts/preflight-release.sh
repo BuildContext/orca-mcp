@@ -80,6 +80,21 @@ else
   fail "npm pack --dry-run failed — see /tmp/orca-preflight-pack.log"
 fi
 
+# ── packed artifact starts (catches modules missing from "files") ─────────
+PACK_DIR="$(mktemp -d)"
+if npm pack --ignore-scripts --pack-destination "$PACK_DIR" >/tmp/orca-preflight-packrun.log 2>&1 \
+    && tar -xzf "$PACK_DIR"/*.tgz -C "$PACK_DIR" \
+    && packed_version="$(node "$PACK_DIR/package/server.mjs" --version 2>>/tmp/orca-preflight-packrun.log)"; then
+  if [[ "$packed_version" == *"$VERSION"* ]]; then
+    pass "packed server.mjs --version ($packed_version)"
+  else
+    fail "packed server.mjs --version printed '$packed_version', expected $VERSION"
+  fi
+else
+  fail "packed server.mjs does not start — see /tmp/orca-preflight-packrun.log"
+fi
+rm -rf "$PACK_DIR"
+
 # ── scrub (host-local / private markers) ──────────────────────────────────
 # Universal patterns only — no deployment-specific names, hosts, or people.
 # Org-private patterns live outside the repo: set SCRUB_DENYLIST_FILE to a

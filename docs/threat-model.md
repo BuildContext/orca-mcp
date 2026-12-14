@@ -135,8 +135,8 @@ MCP security guidance (official best practices and the above advisories) converg
 | Per-worktree ACL (NAS-259) | **On isolated dispatch** | Named + default `u:orca-worker:rwx` on that checkout only; parent `workspaces/` is never granted |
 | Gitdir pointer harden (NAS-266) | **On isolated dispatch** | `.git` must stay a regular `gitdir:` file; sticky 1775 + 0444 pointer so 994 cannot replace it |
 | Signed-store freshness (NAS-268) | **On** | Envelope v2 `{n,ts}`; signer-held monotonic `n`; stale MAC replay rejected |
-| Keychain store signer (macOS desktop) | **Opt-in** | `ORCA_BRIDGE_STORE_SIGNER=keychain`; HMAC key in the login Keychain, in-process signing, seq file 0600. **Same-uid only** — see below |
-| stdio cancel / concurrency | **On** | `notifications/cancelled` aborts the request and its orca child; `ping` answered inline; orch mutations still serialized per client |
+| Keychain store signer (macOS desktop) | **Opt-in** | `ORCA_BRIDGE_STORE_SIGNER=keychain`; HMAC key in an explicit Keychain (default login), in-process signing, seq file 0600. Seq counter commits only after the envelope is written; writers across processes are serialized by lock files and merge the latest verified store. A missing seq file is first use; an unreadable or malformed one fails closed and is left untouched. A locked or denied Keychain is reported as an error, never as "not found". **Same-uid only** — see below |
+| stdio cancel / concurrency | **On** | `notifications/cancelled` aborts reads (`health`, `await`, `check`) and their orca child; mail an aborted `await`/consuming `check` had already taken is held and returned on the next identical call (`redelivered: true`). Mutations (`dispatch`, `release`, orchestration `cli`, sender resolution) run to completion. `ping` answered inline; active/queued calls bounded (`ORCA_BRIDGE_STDIO_MAX_ACTIVE` / `_MAX_QUEUED`); orch mutations still serialized per client |
 | CLI exact-form allowlist | **On** (NAS-227); `0`/`false`/`off` = warn-only | `ORCA_BRIDGE_CLI_HARDENING` |
 | Capability toolsets | **Opt-in restrict** | `ORCA_BRIDGE_TOOLSETS`, `--read-only`; default = all tiers |
 

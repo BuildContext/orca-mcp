@@ -103,7 +103,7 @@ MCP clients cannot natively control Orca. Shelling out to the CLI works only whe
 - **Zero npm dependencies** — `node server.mjs` and done
 - **Mac LaunchAgent** + **Linux systemd** deploy helpers under `deploy/`
 
-Current bridge version: **0.3.0** (from `package.json`).
+Current bridge version: **0.3.6** (from `package.json`).
 
 ---
 
@@ -113,7 +113,7 @@ Current bridge version: **0.3.0** (from `package.json`).
 
 Desktop MCP hosts (Claude Desktop, Cursor, VS Code, Windsurf, Claude Code) launch the bridge as a **subprocess** and speak **newline-delimited JSON-RPC** on stdin/stdout. No browser OAuth — secrets come from the environment (MCP guidance for stdio servers).
 
-**Published package:** pin the version with `npx -y orca-mcp@0.3.0`. Prefer the [container image](#container-ghcr) for long-lived or privileged hosts.
+**Published package:** pin the version with `npx -y orca-mcp@0.3.6`. Prefer the [container image](#container-ghcr) for long-lived or privileged hosts.
 
 ### Standard config (local checkout)
 
@@ -148,7 +148,7 @@ After the first npm publish, the same host configs can switch to the registry pa
   "mcpServers": {
     "orca": {
       "command": "npx",
-      "args": ["-y", "orca-mcp@0.3.0", "--stdio"],
+      "args": ["-y", "orca-mcp@0.3.6", "--stdio"],
       "env": {
         "ORCA_BRIDGE_TOKEN": "<openssl rand -hex 32>",
         "ORCA_CLI_COMMAND": "orca"
@@ -217,8 +217,19 @@ For that path keep each call short: `ORCA_BRIDGE_AWAIT_MAX_MS` caps every
 await/check window, `notifications/progress` is sent every
 `ORCA_BRIDGE_PROGRESS_MS` (default 10 s) when the host passes a
 `progressToken`, `ping` and `notifications/cancelled` are handled immediately
-even while a long `dispatch` runs, and a cancelled call kills its orca child.
-Leave out the `admin` toolset (no raw `cli`) unless you need it.
+even while a long `dispatch` runs. Cancelling a read (`health`, `await`,
+`check`) kills its orca child; if an `await` or consuming `check` had already
+taken mail, the next identical call returns it with `redelivered: true`.
+Mutations (`dispatch`, `release`, orchestration `cli`) are not killed
+mid-flight: they finish and their result is dropped.
+
+Leave out the `admin` toolset unless you need it. `status,dispatch` means
+**no admin-tier CLI forms**, not "no `cli`": it still allows the allowlisted
+read-only `cli` forms, `orchestration reply`, and ownership-gated
+`terminal close`, alongside `dispatch` / `await` / `release` / `check`.
+Concurrency is bounded by `ORCA_BRIDGE_STDIO_MAX_ACTIVE` (default 8) and
+`ORCA_BRIDGE_STDIO_MAX_QUEUED` (default 64); `ping` and cancellation are
+outside the limit.
 
 Windows: use the **Standard config (local checkout)** JSON above with
 absolute paths; the Keychain signer is macOS-only.
@@ -233,7 +244,7 @@ absolute paths; the Keychain signer is macOS-only.
 claude mcp add orca --env ORCA_BRIDGE_TOKEN=… -- node /absolute/path/to/orca-mcp/server.mjs --stdio
 
 # After npm publish (pin the version):
-claude mcp add orca --env ORCA_BRIDGE_TOKEN=… -- npx -y orca-mcp@0.3.0 --stdio
+claude mcp add orca --env ORCA_BRIDGE_TOKEN=… -- npx -y orca-mcp@0.3.6 --stdio
 ```
 
 </details>
@@ -247,7 +258,7 @@ claude mcp add orca --env ORCA_BRIDGE_TOKEN=… -- npx -y orca-mcp@0.3.0 --stdio
 - Args: `/absolute/path/to/orca-mcp/server.mjs --stdio`
 - Env: `ORCA_BRIDGE_TOKEN`, optional `ORCA_CLI_COMMAND`
 
-Or merge the **Standard config (local checkout)** into Cursor’s MCP JSON. After npm publish you can switch to `npx` + `orca-mcp@0.3.0` as in the “Soon: npm package” example.
+Or merge the **Standard config (local checkout)** into Cursor’s MCP JSON. After npm publish you can switch to `npx` + `orca-mcp@0.3.6` as in the “Soon: npm package” example.
 
 </details>
 
@@ -259,7 +270,7 @@ Or merge the **Standard config (local checkout)** into Cursor’s MCP JSON. Afte
 code --add-mcp '{"name":"orca","command":"node","args":["/absolute/path/to/orca-mcp/server.mjs","--stdio"],"env":{"ORCA_BRIDGE_TOKEN":"<token>"}}'
 
 # After npm publish:
-# code --add-mcp '{"name":"orca","command":"npx","args":["-y","orca-mcp@0.3.0","--stdio"],"env":{"ORCA_BRIDGE_TOKEN":"<token>"}}'
+# code --add-mcp '{"name":"orca","command":"npx","args":["-y","orca-mcp@0.3.6","--stdio"],"env":{"ORCA_BRIDGE_TOKEN":"<token>"}}'
 ```
 
 Or add the same object under `"mcp": { "servers": { … } }` in `.vscode/mcp.json` / user `settings.json` (see current VS Code MCP docs for the exact key — it has moved between preview builds).
@@ -287,7 +298,10 @@ Cascade → MCP servers → add a stdio server with the **Standard config** fiel
 | `ORCA_BRIDGE_DEBUG` | no | `0` mutes access log (stderr in stdio mode) |
 | `ORCA_BRIDGE_STORE_SIGNER` | no | `keychain` = macOS Keychain HMAC key for pin/ownership stores (run `--init-keychain` once) |
 | `ORCA_BRIDGE_AWAIT_MAX_MS` | no | Cap for await/check windows (can only shorten the built-in 45 s; min 1 s). Cloud relay: `25000` |
-| `ORCA_BRIDGE_PROGRESS_MS` | no | stdio `notifications/progress` interval for calls with a `progressToken` (default `10000`, `0` = off) |
+| `ORCA_BRIDGE_PROGRESS_MS` | no | stdio `notifications/progress` interval for calls with a `progressToken` (default `10000`, `0` = off, clamped to 1 s – 1 h) |
+| `ORCA_BRIDGE_STDIO_MAX_ACTIVE` | no | stdio: max tool calls running at once (default `8`, 1–64) |
+| `ORCA_BRIDGE_STDIO_MAX_QUEUED` | no | stdio: max tool calls waiting; beyond that the call is rejected as busy (default `64`, 0–1024) |
+| `ORCA_BRIDGE_KEYCHAIN_PATH` | no | Keychain file for the `keychain` signer (default `~/Library/Keychains/login.keychain-db`) |
 | `ORCA_BRIDGE_MAX_OUTPUT_CHARS` | no | Tail of CLI output kept in results (2000–30000, default 30000) |
 | `HINDSIGHT_URL` | no | Not used on the stdio path today (HTTP proxy only) |
 
@@ -303,7 +317,7 @@ printf '%s\n' \
   '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
   | node /absolute/path/to/orca-mcp/server.mjs --stdio
 # Expect two JSON-RPC response lines on stdout (initialize + tools/list); banners on stderr only.
-# After npm publish you can substitute: npx -y orca-mcp@0.3.0 --stdio
+# After npm publish you can substitute: npx -y orca-mcp@0.3.6 --stdio
 ```
 
 ---
@@ -314,20 +328,20 @@ Docker's guidance for privileged MCP servers is **container over bare registry i
 
 ```bash
 # pin by semver
-docker pull ghcr.io/buildcontext/orca-mcp:0.3.0
+docker pull ghcr.io/buildcontext/orca-mcp:0.3.6
 
 # stdio (local MCP host launches the container)
 docker run --rm -i \
   -e ORCA_BRIDGE_TOKEN \
   -e ORCA_CLI_COMMAND=orca \
-  ghcr.io/buildcontext/orca-mcp:0.3.0 --stdio
+  ghcr.io/buildcontext/orca-mcp:0.3.6 --stdio
 
 # HTTP on loopback (publish via Funnel / reverse proxy yourself)
 docker run --rm \
   -e ORCA_BRIDGE_TOKEN \
   -e ORCA_BRIDGE_PUBLIC_ORIGIN=https://your-host.example.ts.net \
   -p 127.0.0.1:8787:8787 \
-  ghcr.io/buildcontext/orca-mcp:0.3.0
+  ghcr.io/buildcontext/orca-mcp:0.3.6
 ```
 
 After each release the image is also digest-pinned in the GitHub Release notes. Prefer the digest in production:
@@ -360,7 +374,7 @@ export ORCA_BRIDGE_PUBLIC_ORIGIN="https://your-host.example.ts.net"   # optional
 node server.mjs --port 8787
 
 # After npm publish (HTTP mode):
-# npx -y orca-mcp@0.3.0 --port 8787
+# npx -y orca-mcp@0.3.6 --port 8787
 ```
 
 The server binds **127.0.0.1 only**. Publish it yourself:
@@ -493,7 +507,9 @@ still fails closed (`handle_not_owned` on a foreign handle).
 | `ORCA_BRIDGE_KEYCHAIN_SERVICE` / `ORCA_BRIDGE_KEYCHAIN_ACCOUNT` | Keychain item coordinates (default `orca-mcp-store-signer` / current user) |
 | `ORCA_BRIDGE_STORE_SIGNER_SEQ` | Seq-counter file for the keychain signer (default `~/Library/Application Support/orca-mcp/store-seq.json`) |
 | `ORCA_BRIDGE_AWAIT_MAX_MS` | Cap for await/check long-poll windows (only shortens the built-in 45 s) |
-| `ORCA_BRIDGE_PROGRESS_MS` | stdio only. Progress-notification interval (default `10000`, `0` = off) |
+| `ORCA_BRIDGE_PROGRESS_MS` | stdio only. Progress-notification interval (default `10000`, `0` = off, clamped to 1 s – 1 h) |
+| `ORCA_BRIDGE_STDIO_MAX_ACTIVE` / `ORCA_BRIDGE_STDIO_MAX_QUEUED` | stdio only. Bound concurrent and queued tool calls (defaults `8` / `64`); `ping` and cancellation bypass the limit |
+| `ORCA_BRIDGE_KEYCHAIN_PATH` | Keychain file used for both lookup and `--init-keychain` (default login Keychain) |
 | `ORCA_BRIDGE_MAX_OUTPUT_CHARS` | Tail of CLI stdout/stderr in results (2000–30000) |
 | `--doctor` | CLI flag. Preflight (node, token, orca binary + `orca status`, store signer); JSON on stdout, exit 0 when ready |
 | `--init-keychain [--force]` | CLI flag (macOS). Create (or replace) the Keychain HMAC key; never prints it |
@@ -559,7 +575,8 @@ When a tier is disabled, the bridge returns a structured error (not a bare strin
 ### Recommended hardened deploy (shared / untrusted)
 
 ```bash
-# Supervised coordinators only — no raw admin cli:
+# Supervised coordinators only — no admin-tier cli forms
+# (allowlisted read-only cli, orchestration reply and terminal close remain):
 export ORCA_BRIDGE_TOOLSETS=status,dispatch
 # CLI exact-form allowlist is already ON by default (NAS-227).
 
@@ -633,7 +650,7 @@ stay outside `/home`** — a checkout under `/home/...` fails with
 **B. Global npm install** (root-owned binary, shared across accounts):
 
 ```bash
-sudo npm i -g orca-mcp@0.3.0     # → /usr/lib/node_modules/orca-mcp, root:root
+sudo npm i -g orca-mcp@0.3.6     # → /usr/lib/node_modules/orca-mcp, root:root
 sudo -u orca orca-mcp --version  # prove the service account can execute it
 ```
 
