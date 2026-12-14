@@ -1,5 +1,30 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Claude Desktop / cloud-relay hardening for `--stdio`.**
+  - `--doctor` preflight: node, token, resolved orca binary, `orca status`,
+    store-signer sign/verify. JSON on stdout, exit 0 only when ready.
+  - macOS orca resolution for GUI hosts with launchd's minimal `PATH`: PATH
+    (absolute entries only), then `~/.local/bin`, `/opt/homebrew/bin`,
+    `/usr/local/bin`, the Orca app bundle. Orca children get a `PATH` with the
+    orca and node directories. Linux/Windows rules unchanged.
+  - `ORCA_BRIDGE_STORE_SIGNER=keychain` (macOS): HMAC key in the login
+    Keychain (`--init-keychain`), persisted seq counters re-read on every
+    operation. Same-uid boundary only — see docs/threat-model.md.
+  - stdio requests now run concurrently after `initialize`; `ping` is answered
+    inline; `notifications/cancelled` aborts the request (kills the orca
+    child) and suppresses its response. Orch mutations stay serialized by the
+    per-client orch lock.
+  - `notifications/progress` every `ORCA_BRIDGE_PROGRESS_MS` for `tools/call`
+    with a `progressToken`.
+  - `ORCA_BRIDGE_AWAIT_MAX_MS` and `ORCA_BRIDGE_MAX_OUTPUT_CHARS` (can only
+    shorten/shrink the built-in limits).
+  - `health` reports `orcaBinarySource`.
+
+
 ## 0.3.6 — 2026-08-15
 
 ### Added

@@ -74,6 +74,17 @@ import {
   resolveCliPolicyConfig,
 } from './lib/cli-policy.mjs';
 import { createToolsetGate } from './lib/toolsets.mjs';
+import { resolveOrcaBinary, buildChildPath } from './lib/host-paths.mjs';
+import { resolveAwaitWindow, resolveMaxOutputChars } from './lib/limits.mjs';
+import { resolveBridgeStoreSigner, initKeychainKey, keychainCoords } from './lib/keychain-signer.mjs';
+import { runDoctor, formatDoctorSummary } from './lib/doctor.mjs';
+import {
+  classifyStdioMessage,
+  requestKey,
+  progressTokenFor,
+  progressNotification,
+  resolveStdioProgressMs,
+} from './lib/stdio-session.mjs';
 import {
   buildCoordinatorGuide,
   buildToolDescription,
@@ -123,7 +134,6 @@ import {
   applyOwnershipListRedaction,
 } from './lib/state-ownership.mjs';
 import {
-  resolveStoreSigner,
   readSignedJsonFile,
   writeSignedJsonFile,
   SIGNED_STORE_MISSING,
@@ -176,7 +186,7 @@ const MIN_BRIDGE_VERSION = '0.2.0';
 const PROTOCOL_TARGET = '2025-11-25';
 const PROTOCOL_FALLBACK = PROTOCOL_TARGET;
 const KNOWN_PROTOCOLS = new Set(['2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25']);
-const MAX_OUTPUT_CHARS = 30_000;      // tail of stdout/stderr returned in tool results
+const MAX_OUTPUT_CHARS = resolveMaxOutputChars(process.env); // tail of stdout/stderr in tool results (≤30k)
 const MAX_BUFFER = 16 * 1024 * 1024;  // execFile maxBuffer
 const DEFAULT_TIMEOUT_MS = 120_000;
 const MAX_TIMEOUT_MS = 570_000;       // under typical tunnel/platform minute caps
@@ -188,6 +198,21 @@ const DEFAULT_REPO = (process.env.ORCA_BRIDGE_DEFAULT_REPO || '').trim();
 const DEFAULT_AGENT = (process.env.ORCA_BRIDGE_DEFAULT_AGENT || 'omp').trim() || 'omp';
 // ORCA_BRIDGE_DEBUG=0 mutes the verbose access log (on by default).
 const DEBUG_REQ = process.env.ORCA_BRIDGE_DEBUG !== '0';
+// macOS GUI hosts (Claude Desktop) launch with launchd's minimal PATH: resolve
+// an absolute orca path once at boot and give orca children a sane PATH.
+// Linux/Windows behaviour is unchanged. See lib/host-paths.mjs.
+const ORCA_BINARY = resolveOrcaBinary();
+// stdio: emit notifications/progress every N ms for tools/call that carry a
+// progressToken (keeps desktop/cloud hosts from timing out long calls). 0 = off.
+const STDIO_PROGRESS_MS = resolveStdioProgressMs(process.env);
+// await/check long-poll window, optionally capped by ORCA_BRIDGE_AWAIT_MAX_MS.
+const AWAIT_WINDOW = resolveAwaitWindow(process.env, {
+  builtinDefaultMs: CHECK_WAIT_DEFAULT_MS,
+  builtinMaxMs: CHECK_WAIT_MAX_MS,
+});
+const ORCA_CHILD_ENV = process.platform === 'darwin'
+  ? { ...process.env, PATH: buildChildPath({ orcaCommand: ORCA_BINARY.command }) }
+  : undefined; // undefined = inherit process.env (previous behaviour)
 // Headless bridge has no ORCA_TERMINAL_HANDLE. Orca ≤1.4.173 requires an explicit
 // sender terminal (--from / check --terminal) for orchestration mutations.
 // Prefer a per-client durable coordinator tab (pin-by-handle); optional env pin.
@@ -391,11 +416,16 @@ const AUDIT_DIR = (process.env.ORCA_BRIDGE_AUDIT_DIR || '').trim()
  * Socket path in production; ORCA_BRIDGE_STORE_SIGNER_KEY only for tests/isolated HOME.
  * Not keyed on runtimeId — bindings survive bridge and runtime restarts.
  */
-const storeSigner = resolveStoreSigner();
+const STORE_SIGNER_RESOLUTION = resolveBridgeStoreSigner();
+const storeSigner = STORE_SIGNER_RESOLUTION.signer;
 if (!storeSigner) {
   console.error(
-    'WARN: no store signer configured (set ORCA_BRIDGE_STORE_SIGNER_SOCKET or ' +
-      'ORCA_BRIDGE_STORE_SIGNER_KEY); pin/ownership store writes will fail closed',
+    STORE_SIGNER_RESOLUTION.error
+      ? `WARN: store signer unavailable: ${STORE_SIGNER_RESOLUTION.error}; ` +
+        'pin/ownership store writes will fail closed'
+      : 'WARN: no store signer configured (set ORCA_BRIDGE_STORE_SIGNER_SOCKET, ' +
+        'ORCA_BRIDGE_STORE_SIGNER=keychain on macOS, or ORCA_BRIDGE_STORE_SIGNER_KEY); ' +
+        'pin/ownership store writes will fail closed',
   );
 }
 
@@ -696,6 +726,40 @@ if (process.argv.includes('--version') || process.argv.includes('-V')) {
   process.exit(0);
 }
 
+// `--init-keychain [--force]`: create the macOS Keychain HMAC key used by
+// ORCA_BRIDGE_STORE_SIGNER=keychain. Never prints the key. No token needed.
+if (process.argv.includes('--init-keychain')) {
+  if (process.platform !== 'darwin') {
+    console.error('--init-keychain is macOS-only');
+    process.exit(1);
+  }
+  const res = initKeychainKey({ ...keychainCoords(), force: process.argv.includes('--force') });
+  console.error(res.ok
+    ? `keychain item "${res.service}" (account ${res.account}) ${res.created ? 'created' : 'already present'}`
+    : `keychain init failed: ${res.error}`);
+  process.exit(res.ok ? 0 : 1);
+}
+
+// `--doctor`: preflight with the same env the desktop host uses. JSON on stdout,
+// summary on stderr, exit 0 only when required checks pass. Runs before the
+// token gate so a missing token is reported instead of a bare FATAL.
+if (process.argv.includes('--doctor')) {
+  const report = await runDoctor({
+    nodeVersion: process.version,
+    platform: process.platform,
+    tokenLength: (process.env.ORCA_BRIDGE_TOKEN || '').length,
+    orca: ORCA_BINARY,
+    execFile,
+    childEnv: ORCA_CHILD_ENV,
+    pathEnv: process.env.PATH,
+    signerResolution: STORE_SIGNER_RESOLUTION,
+    toolsets: TOOLSET_GATE.enabledList,
+  });
+  process.stdout.write(JSON.stringify(report, null, 2) + '\n');
+  console.error(formatDoctorSummary(report));
+  process.exit(report.ok ? 0 : 1);
+}
+
 const TOKEN = process.env.ORCA_BRIDGE_TOKEN || '';
 if (!TOKEN || TOKEN.length < 16) {
   console.error('FATAL: set ORCA_BRIDGE_TOKEN (>=16 chars), e.g. `openssl rand -hex 32`');
@@ -815,8 +879,7 @@ function originFor(req) {
 // (bare `orca` on Linux is the GNOME screen reader); else → orca.
 // See docs/design.md#orca-binary-resolution.
 function orcaBinary() {
-  if (process.env.ORCA_CLI_COMMAND) return process.env.ORCA_CLI_COMMAND;
-  return process.platform === 'linux' ? 'orca-ide' : 'orca';
+  return ORCA_BINARY.command;
 }
 
 // --- CLI transport: runOrcaCli contract from orca_terminal.mjs --------------
@@ -829,6 +892,7 @@ async function runOrca(args, { timeoutMs = DEFAULT_TIMEOUT_MS, cwd, signal = cur
       maxBuffer: MAX_BUFFER,
       cwd: cwd || process.env.HOME,
       signal,
+      ...(ORCA_CHILD_ENV ? { env: ORCA_CHILD_ENV } : {}),
     });
     return { code: 0, stdout: stdout || '', stderr: stderr || '' };
   } catch (error) {
@@ -2102,7 +2166,7 @@ async function dispatchWorker(args = {}) {
     next: {
       action: 'await',
       detail:
-        'Poll: orca { action:"await", runId, waitMs:45000 }. Empty/timeout = continue. ' +
+        `Poll: orca { action:"await", runId, waitMs:${AWAIT_WINDOW.maxMs} }. Empty/timeout = continue. ` +
         'worker_done -> orca { action:"release", dispatchId, terminalHandle }. ' +
         'If inject_recovered=true, prompt was re-sent via terminal send --text … --enter plus a following empty --enter (Grok TUI draft buffer). ' +
         'Stuck TUI: terminal send --interrupt on the worker handle.',
@@ -2121,7 +2185,7 @@ async function awaitDispatch(args = {}) {
   }
   const runId = String(args.run_id || '').trim();
   if (!runId) throw new Error('run_id is required');
-  const waitMs = Math.min(Math.max(args.wait_ms ?? CHECK_WAIT_DEFAULT_MS, 0), CHECK_WAIT_MAX_MS);
+  const waitMs = Math.min(Math.max(args.wait_ms ?? AWAIT_WINDOW.defaultMs, 0), AWAIT_WINDOW.maxMs);
   const types = String(args.types || DEFAULT_WAIT_TYPES).trim() || DEFAULT_WAIT_TYPES;
 
   // Pin first — check --terminal and run-use --from must be the same durable handle.
@@ -2674,6 +2738,7 @@ async function healthPayload({ verbose = false } = {}) {
       protocolTarget: PROTOCOL_TARGET,
     },
     orcaBinary: orcaBinary(),
+    orcaBinarySource: ORCA_BINARY.source,
     defaultAgent: DEFAULT_AGENT,
     defaultRepo: DEFAULT_REPO || null,
     senderTerminal: sender && sender.handle
@@ -2844,7 +2909,7 @@ async function callToolUnlocked(op, a) {
   }
 
   if (op === 'check') {
-    const waitMs = Math.min(Math.max(a.waitMs ?? CHECK_WAIT_DEFAULT_MS, 0), CHECK_WAIT_MAX_MS);
+    const waitMs = Math.min(Math.max(a.waitMs ?? AWAIT_WINDOW.defaultMs, 0), AWAIT_WINDOW.maxMs);
     const types = a.types != null ? String(a.types) : DEFAULT_WAIT_TYPES;
     let ack = a.ack != null && String(a.ack).trim() !== '' ? String(a.ack).trim() : null;
     let ackDropped = null;
@@ -3004,7 +3069,7 @@ async function handleRpc(msg, { sessionId } = {}) {
           serverInfo: { name: 'orca-bridge', version: VERSION },
           instructions:
             'orca-bridge v' + VERSION + ' (min ' + MIN_BRIDGE_VERSION + '). Single tool `orca` + action. ' +
-            'Workers: dispatch → await(waitMs:45000)×N → worker_done → release(dispatchId,terminalHandle). ' +
+            `Workers: dispatch → await(waitMs:${AWAIT_WINDOW.maxMs})×N → worker_done → release(dispatchId,terminalHandle). ` +
             'Runtime/version self-checked lazily on dispatch/await/release (errors include code+recovery). ' +
             'Empty await carries liveness active|idle|stalled|unknown — re-call while active/idle; stalled → diagnose (peek/ping/release+report). ' +
             'question → cli orchestration reply then await+ack. Prefer summary.status over next.action; honor liveness on empty. ' +
@@ -3669,15 +3734,22 @@ function startStdioServer() {
   const clientKey = 'master'; // env master token; same identity as bearer-master over HTTP
   let sessionId = '';
   let shuttingDown = false;
+  // `initialize` runs exclusively; every later request waits for it to settle.
+  // Everything else runs concurrently (orch mutations are still serialized per
+  // client by withClientOrchLock), so ping / cancel / a second call are never
+  // stuck behind a long dispatch or await. See lib/stdio-session.mjs.
+  let initGate = Promise.resolve();
+  /** @type {Map<string, { controller: AbortController, promise: Promise<void> }>} */
+  const inflight = new Map();
 
-  const shutdown = (reason) => {
+  const shutdown = (reason, { abort = false } = {}) => {
     if (shuttingDown) return;
     shuttingDown = true;
-    log(`stdio shutdown (${reason})`);
+    log(`stdio shutdown (${reason}) inflight=${inflight.size}`);
     try { rl.close(); } catch { /* already closed */ }
-    // Drain in-flight RPC before exit so the last response is not dropped.
-    Promise.resolve(chain)
-      .catch(() => {})
+    if (abort) for (const { controller } of inflight.values()) controller.abort(new Error(`shutdown: ${reason}`));
+    // Drain in-flight RPC before exit so the last responses are not dropped.
+    Promise.allSettled([...inflight.values()].map((x) => x.promise))
       .finally(() => process.exit(0));
   };
 
@@ -3687,52 +3759,101 @@ function startStdioServer() {
     terminal: false,
   });
 
-  // Serialize RPC handling so concurrent lines still run in order.
-  let chain = Promise.resolve();
+  function runRequest(msg, controller) {
+    const progressToken = progressTokenFor(msg);
+    let stopProgress = () => {};
+    if (progressToken != null && STDIO_PROGRESS_MS > 0) {
+      const startedMs = Date.now();
+      let n = 0;
+      const timer = setInterval(() => {
+        if (controller.signal.aborted) return;
+        n += 1;
+        writeStdioMessage(progressNotification(progressToken, n, Date.now() - startedMs, msg));
+      }, STDIO_PROGRESS_MS);
+      timer.unref?.();
+      stopProgress = () => clearInterval(timer);
+    }
+    return requestContext.run(
+      { clientKey, sessionId, authKind: 'stdio-env', signal: controller.signal },
+      () => handleRpc(msg, { sessionId }),
+    ).then((handled) => {
+      if (handled.sessionId) sessionId = handled.sessionId;
+      // MCP: after notifications/cancelled the receiver SHOULD NOT respond.
+      if (controller.signal.aborted) return;
+      if (handled.response != null) writeStdioMessage(handled.response);
+    }, (e) => {
+      if (controller.signal.aborted) {
+        log(`stdio rpc cancelled ${msg.method} id=${msg.id}`);
+        return;
+      }
+      if (msg.id !== undefined && msg.id !== null) {
+        writeStdioMessage(rpcError(msg.id, -32603, e?.message || String(e)));
+      }
+      log(`stdio rpc ERROR ${e?.message || e}`);
+    }).finally(stopProgress);
+  }
 
   rl.on('line', (line) => {
     const trimmed = line.trim();
-    if (!trimmed) return;
-    chain = chain.then(async () => {
-      if (shuttingDown) return;
-      let msg;
-      try {
-        msg = JSON.parse(trimmed);
-      } catch (e) {
-        writeStdioMessage(rpcError(null, -32700, 'parse error: ' + e.message));
-        return;
-      }
-      if (Array.isArray(msg)) {
-        writeStdioMessage(rpcError(null, -32600, 'batching not supported'));
-        return;
-      }
-      log(`stdio rpc ${msg.method || '(response)'} client=${clientKey}`);
-      try {
-        const handled = await requestContext.run(
-          { clientKey, sessionId, authKind: 'stdio-env' },
-          () => handleRpc(msg, { sessionId }),
-        );
-        if (handled.sessionId) sessionId = handled.sessionId;
-        if (handled.response != null) writeStdioMessage(handled.response);
-      } catch (e) {
-        const id = msg && typeof msg === 'object' ? msg.id : null;
-        if (id !== undefined && id !== null) {
-          writeStdioMessage(rpcError(id, -32603, e.message || String(e)));
-        }
-        log(`stdio rpc ERROR ${e.message || e}`);
-      }
-    }).catch((e) => {
-      log(`stdio chain ERROR ${e.message || e}`);
+    if (!trimmed || shuttingDown) return;
+    let msg;
+    try {
+      msg = JSON.parse(trimmed);
+    } catch (e) {
+      writeStdioMessage(rpcError(null, -32700, 'parse error: ' + e.message));
+      return;
+    }
+    if (Array.isArray(msg)) {
+      writeStdioMessage(rpcError(null, -32600, 'batching not supported'));
+      return;
+    }
+    if (!msg || typeof msg !== 'object') {
+      writeStdioMessage(rpcError(null, -32600, 'invalid request'));
+      return;
+    }
+    const kind = classifyStdioMessage(msg);
+    log(`stdio rpc ${msg.method || '(response)'} client=${clientKey}`);
+
+    if (kind === 'response') return; // we never send server→client requests
+    if (kind === 'ping') {
+      writeStdioMessage(rpcResult(msg.id, {}));
+      return;
+    }
+    if (kind === 'cancel') {
+      const key = requestKey(msg.params?.requestId);
+      const entry = key && inflight.get(key);
+      if (entry) entry.controller.abort(new Error(`cancelled: ${msg.params?.reason || 'client request'}`));
+      return;
+    }
+
+    const controller = new AbortController();
+    const key = kind === 'request' ? requestKey(msg.id) : null;
+    let promise;
+    if (msg.method === 'initialize') {
+      promise = initGate.then(() => runRequest(msg, controller));
+      initGate = promise.catch(() => {});
+    } else {
+      promise = initGate.then(() => runRequest(msg, controller));
+    }
+    const settled = promise.catch((e) => log(`stdio chain ERROR ${e?.message || e}`));
+    const entryKey = key || `notification:${Math.random()}`;
+    if (key && inflight.has(key)) log(`WARN: duplicate in-flight request id ${msg.id}`);
+    inflight.set(entryKey, { controller, promise: settled });
+    settled.finally(() => {
+      if (inflight.get(entryKey)?.promise === settled) inflight.delete(entryKey);
     });
   });
 
   rl.on('close', () => shutdown('stdin-eof'));
   process.stdin.on('end', () => shutdown('stdin-end'));
-  process.on('SIGINT', () => shutdown('SIGINT'));
-  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT', { abort: true }));
+  process.on('SIGTERM', () => shutdown('SIGTERM', { abort: true }));
 
   log(`orca-bridge v${VERSION} stdio mode (protocol ${PROTOCOL_TARGET})`);
-  log(`orca binary: ${orcaBinary()} | auth=ORCA_BRIDGE_TOKEN (env)`);
+  log(`orca binary: ${orcaBinary()} (${ORCA_BINARY.source}) | auth=ORCA_BRIDGE_TOKEN (env)`);
+  log(`store signer: ${STORE_SIGNER_RESOLUTION.mode}${storeSigner ? '' : ' (unavailable)'}`);
+  log(`toolsets: [${TOOLSET_GATE.enabledList.join(',')}] source=${TOOLSET_GATE.source}` +
+    (TOOLSET_GATE.readOnly ? ' read-only' : ''));
   logStateOwnershipWarnings();
 }
 

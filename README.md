@@ -168,7 +168,60 @@ Edit the desktop config and restart Claude Desktop:
 - macOS: `~/Library/Application Support/Claude/claude_desktop_config.json`
 - Windows: `%APPDATA%\Claude\claude_desktop_config.json`
 
-Use the **Standard config (local checkout)** JSON above (`mcpServers.orca`).
+Claude Desktop launches servers with launchd's minimal `PATH`
+(`/usr/bin:/bin:/usr/sbin:/sbin`), and restarts them on every app launch. On
+macOS use **absolute paths** and the **Keychain store signer** so sender pins and
+dispatch ownership survive restarts:
+
+```bash
+# once, in Terminal (creates the HMAC key in the login Keychain; never printed)
+node /absolute/path/to/orca-mcp/server.mjs --init-keychain
+```
+
+```json
+{
+  "mcpServers": {
+    "orca": {
+      "command": "/opt/homebrew/bin/node",
+      "args": ["/absolute/path/to/orca-mcp/server.mjs", "--stdio"],
+      "env": {
+        "ORCA_BRIDGE_TOKEN": "<openssl rand -hex 32>",
+        "ORCA_CLI_COMMAND": "/absolute/path/to/orca",
+        "ORCA_BRIDGE_STORE_SIGNER": "keychain",
+        "ORCA_BRIDGE_TOOLSETS": "status,dispatch",
+        "ORCA_BRIDGE_AWAIT_MAX_MS": "25000",
+        "ORCA_BRIDGE_MAX_OUTPUT_CHARS": "12000"
+      }
+    }
+  }
+}
+```
+
+`which node` and `which orca` in your terminal give the two paths. If
+`ORCA_CLI_COMMAND` is unset the bridge searches `PATH`, then `~/.local/bin`,
+`/opt/homebrew/bin`, `/usr/local/bin` and the Orca app bundle, and gives the orca
+CLI a `PATH` that includes the node and orca directories.
+
+Preflight with the **same** env the app will use (exit 0 = ready):
+
+```bash
+env -i HOME="$HOME" PATH=/usr/bin:/bin \
+  ORCA_BRIDGE_TOKEN=… ORCA_CLI_COMMAND=/absolute/path/to/orca ORCA_BRIDGE_STORE_SIGNER=keychain \
+  /opt/homebrew/bin/node /absolute/path/to/orca-mcp/server.mjs --doctor
+```
+
+**Cloud chats.** When a claude.ai conversation is linked to the computer
+through the Claude desktop app, local stdio servers from this config are
+relayed to that conversation, so a cloud Claude can act as the coordinator.
+For that path keep each call short: `ORCA_BRIDGE_AWAIT_MAX_MS` caps every
+await/check window, `notifications/progress` is sent every
+`ORCA_BRIDGE_PROGRESS_MS` (default 10 s) when the host passes a
+`progressToken`, `ping` and `notifications/cancelled` are handled immediately
+even while a long `dispatch` runs, and a cancelled call kills its orca child.
+Leave out the `admin` toolset (no raw `cli`) unless you need it.
+
+Windows: use the **Standard config (local checkout)** JSON above with
+absolute paths; the Keychain signer is macOS-only.
 
 </details>
 
@@ -232,6 +285,10 @@ Cascade → MCP servers → add a stdio server with the **Standard config** fiel
 | `ORCA_BRIDGE_SENDER_TITLE` | no | Title for auto-created coordinator tabs |
 | `ORCA_BRIDGE_SENDER_SHARED` | no | `1` = single-tenant sender pin |
 | `ORCA_BRIDGE_DEBUG` | no | `0` mutes access log (stderr in stdio mode) |
+| `ORCA_BRIDGE_STORE_SIGNER` | no | `keychain` = macOS Keychain HMAC key for pin/ownership stores (run `--init-keychain` once) |
+| `ORCA_BRIDGE_AWAIT_MAX_MS` | no | Cap for await/check windows (can only shorten the built-in 45 s; min 1 s). Cloud relay: `25000` |
+| `ORCA_BRIDGE_PROGRESS_MS` | no | stdio `notifications/progress` interval for calls with a `progressToken` (default `10000`, `0` = off) |
+| `ORCA_BRIDGE_MAX_OUTPUT_CHARS` | no | Tail of CLI output kept in results (2000–30000, default 30000) |
 | `HINDSIGHT_URL` | no | Not used on the stdio path today (HTTP proxy only) |
 
 **stdout is protocol-only.** All logs go to **stderr** in `--stdio` mode. Do not wrap the process with tools that print banners on stdout.
@@ -432,6 +489,14 @@ still fails closed (`handle_not_owned` on a foreign handle).
 | `PORT` / `--port` | HTTP only. Listen port (default `8787`) |
 | `--read-only` | CLI flag equivalent to `ORCA_BRIDGE_TOOLSETS=status` (wins over the env var) |
 | `--stdio` | CLI flag. Select stdio transport instead of Streamable HTTP |
+| `ORCA_BRIDGE_STORE_SIGNER` | `keychain` (macOS) = in-process signer with the HMAC key in the login Keychain. Socket signer wins if both are set. See threat model for limits |
+| `ORCA_BRIDGE_KEYCHAIN_SERVICE` / `ORCA_BRIDGE_KEYCHAIN_ACCOUNT` | Keychain item coordinates (default `orca-mcp-store-signer` / current user) |
+| `ORCA_BRIDGE_STORE_SIGNER_SEQ` | Seq-counter file for the keychain signer (default `~/Library/Application Support/orca-mcp/store-seq.json`) |
+| `ORCA_BRIDGE_AWAIT_MAX_MS` | Cap for await/check long-poll windows (only shortens the built-in 45 s) |
+| `ORCA_BRIDGE_PROGRESS_MS` | stdio only. Progress-notification interval (default `10000`, `0` = off) |
+| `ORCA_BRIDGE_MAX_OUTPUT_CHARS` | Tail of CLI stdout/stderr in results (2000–30000) |
+| `--doctor` | CLI flag. Preflight (node, token, orca binary + `orca status`, store signer); JSON on stdout, exit 0 when ready |
+| `--init-keychain [--force]` | CLI flag (macOS). Create (or replace) the Keychain HMAC key; never prints it |
 
 State files (mode `600` where applicable) — all under the `HOME` of the account the
 bridge runs as, and **all must be owned by that account** (see

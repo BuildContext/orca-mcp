@@ -135,6 +135,8 @@ MCP security guidance (official best practices and the above advisories) converg
 | Per-worktree ACL (NAS-259) | **On isolated dispatch** | Named + default `u:orca-worker:rwx` on that checkout only; parent `workspaces/` is never granted |
 | Gitdir pointer harden (NAS-266) | **On isolated dispatch** | `.git` must stay a regular `gitdir:` file; sticky 1775 + 0444 pointer so 994 cannot replace it |
 | Signed-store freshness (NAS-268) | **On** | Envelope v2 `{n,ts}`; signer-held monotonic `n`; stale MAC replay rejected |
+| Keychain store signer (macOS desktop) | **Opt-in** | `ORCA_BRIDGE_STORE_SIGNER=keychain`; HMAC key in the login Keychain, in-process signing, seq file 0600. **Same-uid only** — see below |
+| stdio cancel / concurrency | **On** | `notifications/cancelled` aborts the request and its orca child; `ping` answered inline; orch mutations still serialized per client |
 | CLI exact-form allowlist | **On** (NAS-227); `0`/`false`/`off` = warn-only | `ORCA_BRIDGE_CLI_HARDENING` |
 | Capability toolsets | **Opt-in restrict** | `ORCA_BRIDGE_TOOLSETS`, `--read-only`; default = all tiers |
 
@@ -143,6 +145,7 @@ MCP security guidance (official best practices and the above advisories) converg
 - **No OS sandbox** (no container, seccomp, or FS jail imposed by the bridge)
 - **Per-dispatch worker uid** — still unshipped (`perDispatchUid: false`). Worker-to-worker isolation is **ACL-narrowed** (per-worktree grant at dispatch), not uid-split. Sibling workers that can guess another checkout path may still reach it if that tree's ACL remains. See [runbooks/nas-255-worker-uid.md](./runbooks/nas-255-worker-uid.md).
 - **Hostile file content committed as 997** — 994 writes the checkout; the bridge commits named paths after a gitdir assert. Bodies are not sanitized.
+- **Keychain signer vs. same-uid processes** — `ORCA_BRIDGE_STORE_SIGNER=keychain` is not a separate-uid boundary. Any process running as the same macOS user can read the Keychain item with `security find-generic-password` (or rewrite the seq file) and forge or roll back pin/ownership stores. It only stops blind edits/rollback by tools that do not know about the item. Workers that run as the desktop user are therefore trusted at the store layer; use the socket signer under a dedicated uid where that matters. `--init-keychain` passes the new key on `security`'s argv for that one short process (visible to same-uid `ps`).
 - **Signer-uid compromise** — a principal who also holds the store-signer uid can reset the monotonic `n` counter. That is the trust root; it is not a worker escape.
 - **Permissive toolset defaults** — admin toolset on; CLI exact-form hardening on
 - **No per-caller authorization** beyond “has a valid token/session”
