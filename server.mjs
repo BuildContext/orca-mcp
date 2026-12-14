@@ -153,6 +153,8 @@ import {
   updateSignedJsonFile,
   SIGNED_STORE_MISSING,
   createMemorySeqStore,
+  storeIdFor,
+  inferStoreId,
 } from './lib/store-signer.mjs';
 import { executeReleaseWorker } from './lib/release-worker.mjs';
 import {
@@ -476,11 +478,26 @@ if (process.argv.includes('--doctor')) {
       }
       : undefined,
     socketReachable: doctorSigner.mode === 'socket'
+      // The daemon's own ping: proves the listener speaks the signer
+      // protocol, and neither signs nor persists anything.
       ? () => new Promise((resolve) => {
         const sock = net.createConnection(process.env.ORCA_BRIDGE_STORE_SIGNER_SOCKET.trim());
-        const done = (r) => { sock.destroy(); resolve(r); };
+        let buf = '';
+        let settled = false;
+        const done = (r) => { if (settled) return; settled = true; sock.destroy(); resolve(r); };
+        sock.setEncoding('utf8');
         sock.setTimeout(3_000, () => done({ ok: false, code: 'timeout' }));
-        sock.once('connect', () => done({ ok: true }));
+        sock.once('connect', () => sock.write(JSON.stringify({ op: 'ping', id: 1 }) + '\n'));
+        sock.on('data', (chunk) => {
+          buf += chunk;
+          if (buf.length > 4096) return done({ ok: false, code: 'not_signer' });
+          const nl = buf.indexOf('\n');
+          if (nl < 0) return undefined;
+          let msg = null;
+          try { msg = JSON.parse(buf.slice(0, nl)); } catch { /* not ours */ }
+          return done(msg && msg.ok === true && msg.pong === true ? { ok: true } : { ok: false, code: 'not_signer' });
+        });
+        sock.once('end', () => done({ ok: false, code: 'not_signer' }));
         sock.once('error', (e) => done({ ok: false, code: e?.code || 'error' }));
       })
       : undefined,
@@ -608,14 +625,34 @@ const dispatchRegistry = createDispatchRegistry();
 const OWNERSHIP_STORE = path.join(AUDIT_DIR, 'dispatch-ownership.json');
 
 /**
- * Persist the binding(s) this process just made. Only those rows are merged
- * into the latest verified durable state, under the store lock; durable rows
- * always win (see mergeOwnershipBindings). Returns a result the caller logs.
+ * Rows this process bound or released that are not durable yet (a failed or
+ * skipped write). Retried with the next ownership write, so a dispatch whose
+ * first write failed does not silently drop out of the durable store when a
+ * later dispatch writes successfully.
+ * @type {Map<string, object>}
+ */
+const pendingOwnershipRows = new Map();
+
+/**
+ * Persist the rows this process just changed (a new binding, or an
+ * owner-checked release), plus any earlier rows that failed to persist. Only
+ * those rows are merged into the latest verified durable state, under the
+ * store lock; durable rows always win (see mergeOwnershipBindings).
+ *
+ * After a conflict the live registry adopts the durable row, so this process
+ * never keeps acting on a binding the durable store gives to someone else.
+ *
+ * @returns {Promise<{ ok: boolean, reason?: string, error?: string, conflicts: string[], durable: string[] }>}
  */
 async function persistOwnershipBindings(changedRows) {
+  for (const row of changedRows || []) {
+    if (row?.dispatchId) pendingOwnershipRows.set(String(row.dispatchId), { ...row });
+  }
+  const rows = [...pendingOwnershipRows.values()];
+  if (!rows.length) return { ok: true, conflicts: [], durable: [] };
   if (!storeSigner) {
     console.error('WARN: cannot persist dispatch ownership: store signer unavailable');
-    return { ok: false, reason: 'signer-unavailable' };
+    return { ok: false, reason: 'signer-unavailable', conflicts: [], durable: [] };
   }
   try {
     if (!fs.existsSync(AUDIT_DIR)) {
@@ -624,24 +661,31 @@ async function persistOwnershipBindings(changedRows) {
     let merge = null;
     const res = await updateSignedJsonFile(OWNERSHIP_STORE, storeSigner, (existing) => {
       // updateSignedJsonFile only calls this for a verified or absent store.
-      merge = mergeOwnershipBindings(existing.ok ? existing.payload : null, changedRows);
-      if (!merge.added.length && merge.unchanged.length + merge.conflicts.length === changedRows.length) {
-        return undefined; // nothing new to write
-      }
+      merge = mergeOwnershipBindings(existing.ok ? existing.payload : null, rows);
+      if (!merge.added.length && !merge.updated.length) return undefined; // nothing new to write
       return { version: 1, updatedAt: new Date().toISOString(), bindings: merge.bindings };
     });
-    if (merge && merge.conflicts.length) {
-      console.error(
-        `WARN: dispatch ownership not persisted for ${merge.conflicts.join(', ')}: ` +
-          'the durable store already binds that dispatch to a different owner or terminal (kept)',
-      );
-    }
     if (!res.ok) {
       console.error(
         `WARN: cannot persist dispatch ownership (${res.reason}${res.error ? `: ${res.error}` : ''})` +
-          (res.untouched ? '; store left untouched' : ''),
+          (res.untouched ? '; store left untouched' : '') +
+          `; ${rows.length} row(s) kept for retry`,
       );
-      return res;
+      return { ...res, conflicts: [], durable: [] };
+    }
+    const durable = merge ? [...merge.added, ...merge.updated, ...merge.unchanged] : [];
+    for (const id of durable) pendingOwnershipRows.delete(id);
+    const conflicts = merge ? merge.conflicts : [];
+    for (const id of conflicts) {
+      pendingOwnershipRows.delete(id);
+      reconcileOwnershipConflict(id, merge.conflictRows[id]);
+    }
+    if (conflicts.length) {
+      console.error(
+        `WARN: dispatch ownership not persisted for ${conflicts.join(', ')}: ` +
+          'the durable store binds that dispatch to a different owner or terminal; ' +
+          'this process now follows the durable binding',
+      );
     }
     if (res.write && res.write.chownError) {
       console.error(
@@ -649,10 +693,37 @@ async function persistOwnershipBindings(changedRows) {
           `chown it back to the service user or release-after-restart will fail closed`,
       );
     }
-    return { ...res, conflicts: merge ? merge.conflicts : [] };
+    return { ...res, conflicts, durable };
   } catch (e) {
-    console.error('WARN: cannot persist dispatch ownership:', e.message);
-    return { ok: false, reason: 'error', error: e.message };
+    console.error(`WARN: cannot persist dispatch ownership: ${e.message}; ${rows.length} row(s) kept for retry`);
+    return { ok: false, reason: 'error', error: e.message, conflicts: [], durable: [] };
+  }
+}
+
+/** Live registry and ownership sets follow the durable row after a conflict. */
+function reconcileOwnershipConflict(dispatchId, durableRow) {
+  const id = String(dispatchId);
+  const local = dispatchRegistry.get(id);
+  if (local?.clientKey) {
+    const reg = ownershipFor(local.clientKey);
+    reg.dispatches.delete(id);
+    const stillUses = (field, value) => value && dispatchRegistry.list().some(
+      (r) => r.dispatchId !== id && r.clientKey === local.clientKey && String(r[field] || '') === String(value),
+    );
+    if (local.terminalHandle && !stillUses('terminalHandle', local.terminalHandle)) {
+      reg.workerHandles.delete(String(local.terminalHandle));
+    }
+    if (local.taskId && reg.tasks && !stillUses('taskId', local.taskId)) reg.tasks.delete(String(local.taskId));
+  }
+  if (durableRow?.clientKey) {
+    dispatchRegistry.adoptDurableOwner(id, durableRow);
+    registerOwnedDispatch({
+      runId: durableRow.runId || null,
+      dispatchId: id,
+      terminalHandle: durableRow.terminalHandle || null,
+      taskId: durableRow.taskId || null,
+      clientKey: durableRow.clientKey,
+    });
   }
 }
 
@@ -774,11 +845,46 @@ async function bindOwnedDispatch({
     clientKey: ck,
   });
   const row = dispatchRegistry.listOwnershipBindings().find((b) => b.dispatchId === id);
-  if (row) await persistOwnershipBindings([row]);
-  return bound;
+  const persisted = row ? await persistOwnershipBindings([row]) : { ok: false, conflicts: [], durable: [] };
+  const conflict = persisted.conflicts.includes(id);
+  return {
+    ...bound,
+    durable: persisted.ok === true && persisted.durable.includes(id),
+    conflict,
+  };
+}
+
+/** Persist an owner-checked release so a restart never restores it as running. */
+async function persistReleaseTransition(dispatchId) {
+  const id = dispatchId != null ? String(dispatchId).trim() : '';
+  if (!id) return null;
+  const row = dispatchRegistry.listOwnershipBindings().find((b) => b.dispatchId === id);
+  if (!row || row.status !== 'released') return null;
+  return persistOwnershipBindings([{ ...row, releasedAt: row.releasedAt || new Date().toISOString() }]);
+}
+
+/**
+ * Keychain counters became per-directory in this release. On the first start
+ * after upgrading a checkout that already used the Keychain signer, carry the
+ * old unscoped floor over to the bridge's own live stores (only these two
+ * paths, never a --home backup) so an older correctly signed copy cannot be
+ * accepted as fresh. A no-op once the scoped counter exists.
+ */
+function adoptLegacySeqFloors() {
+  if (!storeSigner || typeof storeSigner.adoptLegacySeqFloor !== 'function') return;
+  for (const file of [SENDER_PIN_STORE, OWNERSHIP_STORE]) {
+    try {
+      if (storeSigner.adoptLegacySeqFloor(storeIdFor(file, storeSigner), inferStoreId(file))) {
+        log(`store counter for ${path.basename(file)} carried over from the unscoped counter`);
+      }
+    } catch (e) {
+      console.error(`WARN: could not carry over the store counter for ${path.basename(file)}: ${e?.message || e}`);
+    }
+  }
 }
 
 // Top-level await is valid in this ESM module; hydrate before accepting traffic.
+adoptLegacySeqFloors();
 await loadPersistedPins();
 const _ownershipHydrated = await loadPersistedOwnership();
 if (_ownershipHydrated > 0) {
@@ -1276,9 +1382,33 @@ async function resolveSenderTerminal(opts = {}) {
     const run = () => resolveSenderTerminalUnshared(opts);
     if (plan.mode === 'trust_cache') return runDetachedFromCancel(run);
     // Discovery may create a tab: serialize it across bridge processes of
-    // this user too, so two cold processes never both create one.
-    return runDetachedFromCancel(() => withFileLock(senderLockPath(clientKey), run, { timeoutMs: 90_000 }));
+    // this user too, so two cold processes never both create one. Waiting for
+    // that lock stays cancellable; once it is held, a cancelled caller never
+    // starts discovery, and the pin another process just wrote is reloaded
+    // first so this one reuses its tab instead of creating another.
+    return withFileLock(senderLockPath(clientKey), async () => {
+      if (signal?.aborted) throw requestCancelledError();
+      await reloadPersistedPin(clientKey);
+      return runDetachedFromCancel(run);
+    }, { timeoutMs: 90_000, signal });
   });
+}
+
+/** Adopt the durable pin for clientKey if another process wrote a newer one. */
+async function reloadPersistedPin(clientKey) {
+  if (!storeSigner) return;
+  try {
+    const res = await readSignedJsonFile(SENDER_PIN_STORE, storeSigner);
+    if (!res.ok) return;
+    const v = res.payload && typeof res.payload === 'object' ? res.payload[clientKey] : null;
+    if (!v || typeof v.handle !== 'string' || !v.handle) return;
+    const cached = senderCaches.get(clientKey);
+    if (cached?.handle === v.handle) return;
+    senderCaches.set(clientKey, { handle: v.handle, at: 0, source: 'persisted', title: v.title || undefined });
+    rememberCoordinatorHandle(v.handle);
+  } catch {
+    /* keep the in-memory view; discovery revalidates it */
+  }
 }
 
 function senderLockPath(clientKey) {
@@ -2218,7 +2348,7 @@ async function dispatchWorker(args = {}) {
 
   // Authoritative ownership bind at dispatch-time only (NAS-248 P0 #4).
   // await/check must never create or reassign clientKey bindings.
-  await bindOwnedDispatch({
+  const ownershipBind = await bindOwnedDispatch({
     runId,
     dispatchId: dispatchId || null,
     terminalHandle: handle,
@@ -2251,6 +2381,18 @@ async function dispatchWorker(args = {}) {
     inject_recovered: injectRecovery.recovered === true,
     inject_landed: injectRecovery.landed,
     client_key: currentClientKey(),
+    // The worker is running either way; say so when its ownership did not
+    // reach the durable store, so the caller does not dispatch it again.
+    ...(dispatchId && ownershipBind && ownershipBind.durable === false
+      ? {
+          ownership_durable: false,
+          ownership_warning: ownershipBind.conflict
+            ? 'worker started, but the durable ownership store binds this dispatch to a different owner or terminal; this bridge follows that binding. Do not dispatch again.'
+            : (ownershipBind.ok === false
+              ? 'worker started, but the ownership bind was refused; release may need the dispatching client. Do not dispatch again.'
+              : 'worker started; ownership is not durable yet (retried on the next ownership write). Release still works until this bridge restarts. Do not dispatch again.'),
+        }
+      : {}),
     worker_isolation: workerIsolationHealth(WORKER_ISOLATION),
     worker_launch_command: workerLaunchCommand,
     worker_capability_minted: Boolean(workerCapability),
@@ -2653,7 +2795,8 @@ async function releaseWorker(args = {}) {
     senderCaches,
     coordinatorHandles,
   };
-  return executeReleaseWorker(args, {
+  const releasedIds = new Set();
+  const result = await executeReleaseWorker(args, {
     clientKey: currentClientKey(),
     ownershipDeps,
     runJson,
@@ -2661,7 +2804,11 @@ async function releaseWorker(args = {}) {
     pick,
     releaseRefusesCoordinator,
     coordinatorHandles,
-    upsertDispatch: (id, row) => dispatchRegistry.upsert(id, row),
+    upsertDispatch: (id, row) => {
+      const next = dispatchRegistry.upsert(id, row);
+      if (next?.status === 'released') releasedIds.add(String(next.dispatchId));
+      return next;
+    },
     purgeWorkerCreds: async (opts = {}) => {
       const did = opts.dispatchId != null ? String(opts.dispatchId).trim() : '';
       const out = { ok: true, cap: null, creds: null };
@@ -2688,6 +2835,17 @@ async function releaseWorker(args = {}) {
       return out;
     },
   });
+  // Persist the owner-checked release itself: the merge only ever moves a
+  // durable row forward to `released`, so a restart cannot restore it as
+  // running (which would also skip shared-credential cleanup later).
+  for (const id of releasedIds) {
+    const persisted = await persistReleaseTransition(id);
+    if (persisted && persisted.ok === false && result && typeof result === 'object') {
+      result.ownership_durable = false;
+      result.ownership_warning = 'released, but the release is not durable yet (retried on the next ownership write)';
+    }
+  }
+  return result;
 }
 
 
@@ -2987,40 +3145,114 @@ const mailboxRedelivery = createRedeliveryStash({
   // restart and is visible to the user's other bridge process.
   filePath: path.join(AUDIT_DIR, 'mailbox-redelivery.json'),
   onEvict: (key) => console.error(`WARN: dropped an undelivered mailbox batch (${key}): stash full or expired`),
+  onDegraded: (e) => console.error(
+    `WARN: mailbox redelivery file unavailable (${e?.code || e?.message || e}); ` +
+      'keeping undelivered batches in this process only',
+  ),
 });
 
 /**
+ * Register a callback for the fate of this request's response:
+ * fn(true) once the transport reported the write succeeded, fn(false) when the
+ * response was not written (cancelled, write error, reader gone). Returns
+ * false when the transport gives no such report (HTTP): the caller must then
+ * treat returning the result as delivery.
+ */
+function onResponseOutcome(fn) {
+  const hooks = requestContext.getStore()?.responseHooks;
+  if (!Array.isArray(hooks)) return false;
+  hooks.push(fn);
+  return true;
+}
+
+/** Keep a claimed batch until its response is out; release it otherwise. */
+function settleClaimOnResponse(key, id, op) {
+  const tracked = onResponseOutcome((delivered) => {
+    try {
+      if (delivered) mailboxRedelivery.retire(key, id);
+      else {
+        mailboxRedelivery.release(key, id);
+        log(`kept a ${op} batch whose response was not delivered, for re-delivery (${key})`);
+      }
+    } catch (e) {
+      console.error(`WARN: mailbox redelivery bookkeeping failed (${key}): ${e?.message || e}`);
+    }
+  });
+  if (!tracked) mailboxRedelivery.retire(key, id);
+}
+
+/** Ack outcome of a live call, attached to a replayed batch. */
+function ackOutcomeOf(fresh) {
+  if (!fresh || typeof fresh !== 'object') return undefined;
+  return {
+    ok: fresh.ok !== false,
+    ...(fresh.ack_dropped ? { ack_dropped: fresh.ack_dropped } : {}),
+    ...(fresh.error_detail ? { error_detail: fresh.error_detail } : {}),
+    ...(fresh.error && typeof fresh.error === 'object' ? { error: fresh.error } : {}),
+  };
+}
+
+/** Mailbox key from what the call will actually poll (resolved sender, run, types). */
+async function resolveMailboxKey(op, clientKey, a) {
+  if (!mailboxKey(op, clientKey, a)) return null; // not consuming: no sender lookup
+  try {
+    const sender = await resolveSenderTerminal();
+    if (!sender?.handle) return null;
+    return mailboxKey(op, clientKey, a, { sender: sender.handle, defaultTypes: DEFAULT_WAIT_TYPES });
+  } catch (e) {
+    if (e?.name === 'AbortError') throw e;
+    return null; // the call itself reports the sender problem
+  }
+}
+
+/**
  * await / consuming check with re-delivery.
- *  - A started call is detached from cancel, so the CLI is never killed after
- *    Orca may already have marked the batch handled.
- *  - If the caller is gone when it returns, a batch with messages is stashed.
- *  - The next call with the same mailbox selection (client, run, terminal,
- *    types) gets the oldest stashed batch first (`redelivered: true`).
- *  - A call carrying an ack still runs against Orca so the ack is applied;
- *    anything it returns is queued behind the stashed batch.
- *  - A batch is only dequeued for a live caller, and is put back if the
- *    caller turned out to be cancelled.
+ *  - A started consuming call is detached from cancel, so the CLI is never
+ *    killed after Orca may already have marked the batch handled. A peek
+ *    consumes nothing and stays cancellable.
+ *  - Every delivered batch is stored as a claim until the transport reports
+ *    its response written; if the write fails or the caller cancelled, it
+ *    goes back to the queue for the next identical call (`redelivered: true`).
+ *  - A call carrying an ack still runs against Orca exactly once so the ack
+ *    is applied; its outcome is attached to a replayed batch (`ack_result`),
+ *    and anything new it returns is queued behind the stashed batch.
  */
 async function mailboxCallWithRedelivery(op, a, clientKey, signal) {
-  const key = mailboxKey(op, clientKey, a);
+  const consuming = mailboxKey(op, clientKey, a) != null || (op === 'check' && a.all && !a.peek);
+  if (!consuming) return callToolUnlocked(op, a); // peek: cancellable, nothing to keep
+  const key = await resolveMailboxKey(op, clientKey, a);
   const hasAck = a.ack != null && String(a.ack).trim() !== '';
   if (key && mailboxRedelivery.has(key)) {
+    let fresh = null;
     if (hasAck) {
-      const fresh = await runDetachedFromCancel(() => callToolUnlocked(op, a));
+      fresh = await runDetachedFromCancel(() => callToolUnlocked(op, a));
       if (fresh?.ok === false && !hasMailboxDelivery(fresh)) return fresh; // ack rejected: say so
       if (hasMailboxDelivery(fresh)) mailboxRedelivery.put(key, fresh);
     }
     if (signal?.aborted) throw requestCancelledError(); // leave it stashed
-    const pending = mailboxRedelivery.take(key);
-    if (pending) {
+    const claimed = mailboxRedelivery.claim(key);
+    if (claimed) {
       log(`redelivering a ${op} batch the caller never received (${key})`);
-      return { ...pending, redelivered: true };
+      settleClaimOnResponse(key, claimed.id, op);
+      return {
+        ...claimed.result,
+        redelivered: true,
+        ...(fresh ? { ack_result: ackOutcomeOf(fresh) } : {}),
+      };
     }
+    // Another process drained it meanwhile: never run the ack a second time.
+    if (fresh) return fresh;
   }
   const result = await runDetachedFromCancel(() => callToolUnlocked(op, a));
-  if (key && signal?.aborted && hasMailboxDelivery(result)) {
-    mailboxRedelivery.put(key, result);
-    log(`kept a ${op} batch whose caller cancelled, for re-delivery (${key})`);
+  if (key && hasMailboxDelivery(result)) {
+    if (signal?.aborted) {
+      mailboxRedelivery.put(key, result);
+      log(`kept a ${op} batch whose caller cancelled, for re-delivery (${key})`);
+    } else if (Array.isArray(requestContext.getStore()?.responseHooks)) {
+      // The transport reports the write: keep a copy until it is out.
+      const id = mailboxRedelivery.putClaimed(key, result);
+      settleClaimOnResponse(key, id, op);
+    }
   }
   return result;
 }
@@ -3082,12 +3314,16 @@ async function callToolUnlocked(op, a) {
     if (types) argv.push('--types', types);
     if (waitMs > 0) argv.push('--wait', '--timeout-ms', String(waitMs));
     argv.push('--json');
-    // Rebind only when not already bound (same rule as await — preserve ack generation).
+    // Same bind rule as await (planAwaitBindAndAck): never run-use while
+    // consuming an ack, even when this process has no binding yet (e.g. after
+    // a restart that replayed a stashed batch). run-use bumps the consumer
+    // generation, which would make the ack the caller holds stale.
     // NAS-248 P0 #4: check must not registerOwnedDispatch / claim ownership.
     if (a.runId) {
       const rid = String(a.runId);
       const sender = await resolveSenderTerminal();
-      if (!isRunBound(rid, sender.handle)) {
+      const bindPlan = planAwaitBindAndAck({ bound: isRunBound(rid, sender.handle), ack });
+      if (bindPlan.runUse) {
         const useRes = await runJson(
           ['orchestration', 'run-use', '--id', rid, '--json'],
           { timeoutMs: 30_000 },
@@ -3888,23 +4124,46 @@ function logStateOwnershipWarnings() {
  */
 let stdoutClosed = false;
 let stdoutPendingWrites = 0;
+/**
+ * Output backpressure: past STDOUT_HIGH_WATER unflushed messages the stdio
+ * loop stops reading input (no new requests, pings or cancels produce more
+ * output) until the reader drains to STDOUT_LOW_WATER. Progress heartbeats are
+ * skipped while anything above the low-water mark is pending.
+ */
+const STDOUT_HIGH_WATER = 256;
+const STDOUT_LOW_WATER = 64;
+/** @type {(paused: boolean) => void} */
+let onStdoutPressure = () => {};
 /** @type {(() => void)[]} */
 let stdoutDrainWaiters = [];
 
-/** Resolves when this message has been handed to the OS (or stdout closed). */
+/**
+ * Resolves once this message has been handed to the OS: true when the write
+ * succeeded, false when it failed or stdout was already closed. A successful
+ * OS write is not proof that the client processed the message, but a failed
+ * one is proof that it did not.
+ */
 function writeStdioMessage(msg) {
-  if (stdoutClosed) return Promise.resolve();
+  if (stdoutClosed) return Promise.resolve(false);
   // Compact single-line JSON; embedded newlines in string values are escaped.
   stdoutPendingWrites += 1;
+  if (stdoutPendingWrites === STDOUT_HIGH_WATER) onStdoutPressure(true);
   return new Promise((resolve) => {
-    process.stdout.write(JSON.stringify(msg) + '\n', () => {
+    let line;
+    try {
+      line = JSON.stringify(msg) + '\n';
+    } catch {
+      line = JSON.stringify(rpcError(msg?.id ?? null, -32603, 'response not serializable')) + '\n';
+    }
+    process.stdout.write(line, (err) => {
       stdoutPendingWrites -= 1;
+      if (stdoutPendingWrites === STDOUT_LOW_WATER) onStdoutPressure(false);
       if (stdoutPendingWrites === 0) {
         const waiters = stdoutDrainWaiters;
         stdoutDrainWaiters = [];
         for (const w of waiters) w();
       }
-      resolve();
+      resolve(!err && !stdoutClosed);
     });
   });
 }
@@ -3985,6 +4244,15 @@ function startStdioServer() {
     crlfDelay: Infinity,
     terminal: false,
   });
+  onStdoutPressure = (paused) => {
+    if (shuttingDown) return;
+    if (paused) {
+      log(`stdio output backlog (${stdoutPendingWrites} unflushed); pausing input`);
+      rl.pause();
+    } else {
+      rl.resume();
+    }
+  };
 
   /** Progress heartbeats from acceptance (also while queued) until settle. */
   function startProgress(msg, controller) {
@@ -3994,6 +4262,7 @@ function startStdioServer() {
     let n = 0;
     const timer = setInterval(() => {
       if (controller.signal.aborted) return;
+      if (stdoutPendingWrites > STDOUT_LOW_WATER) return; // reader is behind: skip a heartbeat
       n += 1;
       writeStdioMessage(progressNotification(progressToken, n, Date.now() - startedMs, msg));
     }, STDIO_PROGRESS_MS);
@@ -4004,21 +4273,30 @@ function startStdioServer() {
   // Resolves only after the response has been handed to stdout, so a
   // concurrency slot also bounds output still buffered for a slow reader.
   function runRequest(msg, controller) {
+    /** @type {((delivered: boolean) => void)[]} */
+    const responseHooks = [];
+    const settle = (delivered) => {
+      for (const fn of responseHooks.splice(0)) {
+        try { fn(delivered); } catch (e) { log(`stdio response hook ERROR ${e?.message || e}`); }
+      }
+      return undefined;
+    };
     return requestContext.run(
-      { clientKey, sessionId, authKind: 'stdio-env', signal: controller.signal },
+      { clientKey, sessionId, authKind: 'stdio-env', signal: controller.signal, responseHooks },
       () => handleRpc(msg, { sessionId }),
     ).then((handled) => {
       if (handled.sessionId) sessionId = handled.sessionId;
       // MCP: after notifications/cancelled the receiver SHOULD NOT respond.
-      if (controller.signal.aborted) return undefined;
-      if (handled.response != null) return writeStdioMessage(handled.response);
-      return undefined;
+      if (controller.signal.aborted) return settle(false);
+      if (handled.response != null) return writeStdioMessage(handled.response).then(settle);
+      return settle(false);
     }, (e) => {
       if (controller.signal.aborted) {
         log(`stdio rpc cancelled ${msg.method} id=${msg.id}`);
-        return undefined;
+        return settle(false);
       }
       log(`stdio rpc ERROR ${e?.message || e}`);
+      settle(false);
       if (msg.id !== undefined && msg.id !== null) {
         return writeStdioMessage(rpcError(msg.id, -32603, e?.message || String(e)));
       }

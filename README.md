@@ -225,11 +225,13 @@ For that path keep each call short: `ORCA_BRIDGE_AWAIT_MAX_MS` caps every
 await/check window, `notifications/progress` is sent every
 `ORCA_BRIDGE_PROGRESS_MS` (default 10 s) when the host passes a
 `progressToken`, `ping` and `notifications/cancelled` are handled immediately
-even while a long `dispatch` runs. Cancelling a read (`health`, `await`,
-`check`) kills its orca child; if an `await` or consuming `check` had already
-taken mail, the next identical call returns it with `redelivered: true`.
+even while a long `dispatch` runs. Cancelling `health` or a non-consuming
+peek kills its orca child. A consuming `await` or `check` that has started
+finishes; mail it took after a cancel, or whose response could not be
+written, comes back on the next identical call with `redelivered: true`.
 Mutations (`dispatch`, `release`, orchestration `cli`) are not killed
-mid-flight: they finish and their result is dropped.
+mid-flight: they finish and their result is dropped. A raw
+`cli orchestration check` is not redelivered, so use the `check` op.
 
 Leave out the `admin` toolset unless you need it. `status,dispatch` means
 **no admin-tier CLI forms**, not "no `cli`": it still allows the allowlisted

@@ -55,6 +55,33 @@
 - README: `status,dispatch` means no admin-tier CLI forms (not "no `cli`");
   version pins updated to 0.3.6.
 
+### Fixed (third review of the stdio hardening)
+
+- stdio mailbox: a `worker_done` batch is no longer lost when the response
+  could not be written (stdout closed or the bridge exited). The stash entry is
+  claimed while the line is written, retired on success and released for the
+  next identical call otherwise.
+- `check` with an ack after a restart no longer runs `orchestration run-use`
+  first, which made the replayed delivery's ack stale.
+- Redelivery with an ack runs the ack once and returns `ack_result`; the key
+  uses the resolved sender and the effective `types`; entries expire, the file
+  has a byte budget and lives only in a private directory.
+- Ownership: a failed or conflicting durable write no longer leaves the running
+  bridge believing something else. Rows from a failed write are retried, the
+  durable owner is adopted on conflict, releases are persisted, and the
+  dispatch result says when ownership could not be stored.
+- Keychain signer: a seq file with counters written before directory scoping
+  stays readable after the next write, and the old floor is carried over to the
+  scoped counter, so an older signed copy stays stale after an upgrade.
+  `migrate-store-signatures --dry-run` no longer advances counters.
+- File locks: a holder is dead only when its pid is gone or it recorded an
+  earlier boot id; the wall clock no longer counts. An abandoned reclaim guard
+  is reported instead of removed. Lock waits for sender discovery are
+  cancellable.
+- File fsync errors are reported (directory fsync is skipped only where the
+  platform does not support it); `--doctor` checks the socket signer with a
+  ping; stdio pauses input while too many responses wait to be written.
+
 ### Fixed (second review of the stdio hardening)
 
 - Lock files: a lock is taken atomically (write a private temp file, then
