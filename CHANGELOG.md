@@ -24,6 +24,14 @@
     shorten/shrink the built-in limits).
   - `health` reports `orcaBinarySource`.
 
+### Fixed (fifth review)
+
+- Releasing a worker no longer deletes the shared credentials of a worker another bridge is still provisioning. A dispatch now records a provisioning marker under a cross-process credential lock before it installs the capability, and clears it once the ownership row is durable. A release inspects the markers, the ownership store and its own registry, and purges, under the same lock. A marker whose process is gone is ignored.
+- Workers recorded by v0.3.6 (no isolation fields) count as live for the shared-credential decision. An ownership store that cannot be read (only `ENOENT` is "missing"; `EACCES` is unreadable) or is in an unrecognized form makes the view unknown, so only the released worker's capability is purged. The store is decoded the same way hydration decodes it (`{bindings}` or a bare list).
+- `release` with a dispatch and a handle that no recorded binding links refuses (`dispatch_handle_mismatch`, reason `pair_unproven`) unless Orca confirms the handle is that dispatch's worker. The binding authorized at the start is carried through: if the dispatch's record changes while the close or purge runs, nothing is marked released (`binding_changed`).
+- A cancel that arrives while a fenced `await` is rebinding no longer lets a newer call bind first: the client's next orchestration call waits until that `run-use` settles. The cancelled await starts no retry read.
+- A consuming `await`/`check` resolves the coordinator terminal once and uses it for binding, the read and the replay key. If that lookup fails, it returns `no_sender_terminal` and reads nothing, instead of consuming a batch it could not replay.
+
 ### Fixed (fourth review)
 
 - `release` with a dispatch id and a terminal handle of two different workers is refused (`dispatch_handle_mismatch`) before anything runs; it no longer closes worker B and records worker A as released. A dispatch-only release closes the dispatch's own bound tab. A `retained` answer with no tab to close is reported as `worker_retained_no_handle` instead of success.

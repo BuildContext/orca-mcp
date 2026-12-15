@@ -167,6 +167,7 @@ import {
   adoptLegacySeqFloors,
 } from './lib/store-signer.mjs';
 import { executeReleaseWorker, liveIsolatedSiblings } from './lib/release-worker.mjs';
+import { createProvisioningLedger, ownershipRowsFromPayload, withCredentialLock } from './lib/worker-provisioning.mjs';
 import { ackOutcomeOf, ackFailed } from './lib/ack-outcome.mjs';
 import { createOwnershipPersister } from './lib/ownership-persist.mjs';
 import {
@@ -197,6 +198,7 @@ import {
   planAwaitBindAndAck,
   decideStaleAckAction,
   bindHttpRequestAbort,
+  createSettlingGate,
 } from './lib/await-lifecycle.mjs';
 import { hardenIsolatedWorktree, inferExpectedGitdir } from './lib/worktree-acl.mjs';
 import { toolCallPayload, isFailedToolResult } from './lib/tool-result.mjs';
@@ -427,6 +429,22 @@ function rememberCoordinatorHandle(handle) {
   if (handle) coordinatorHandles.add(String(handle));
 }
 
+/** run-use calls still landing in Orca, per client (review 5, B4). */
+const bindingGate = createSettlingGate();
+
+/**
+ * run-use for this client, tracked until it settles: a cancel releases the
+ * client lock, but the next call waits for this binding before its own.
+ */
+function trackedRunUse(runId, senderHandle) {
+  return bindingGate.track(currentClientKey(), (async () => {
+    const res = await runJson(['orchestration', 'run-use', '--id', runId, '--json'], { timeoutMs: 30_000 });
+    const ok = envOk(res) || res.envelope?.error?.code === 'already_bound';
+    if (ok) markRunBound(runId, senderHandle);
+    return { res, ok };
+  })());
+}
+
 function markRunBound(runId, senderHandle) {
   const reg = ownershipFor(currentClientKey());
   reg.boundRunId = runId ? String(runId) : null;
@@ -649,6 +667,17 @@ const dispatchRegistry = createDispatchRegistry();
 const OWNERSHIP_STORE = path.join(AUDIT_DIR, 'dispatch-ownership.json');
 
 /**
+ * Workers whose capability is installed but whose ownership row is not
+ * durable yet, and the lock that makes "inspect siblings, then purge the
+ * shared credentials" one step against provisioning (review 5, B1).
+ */
+const PROVISIONING = createProvisioningLedger({ dir: path.join(AUDIT_DIR, 'worker-provisioning') });
+function withWorkerCredentialLock(fn) {
+  fs.mkdirSync(AUDIT_DIR, { recursive: true, mode: 0o700 });
+  return withCredentialLock(path.join(AUDIT_DIR, 'worker-creds.lock'), fn);
+}
+
+/**
  * Persist the rows this process just changed (a new binding, or an
  * owner-checked release), plus any earlier rows that failed to persist. Queue
  * and conflict rules live in lib/ownership-persist.mjs; durable rows always win
@@ -722,12 +751,7 @@ async function loadPersistedOwnership() {
       );
       return 0;
     }
-    const raw = res.payload;
-    const bindings = Array.isArray(raw?.bindings)
-      ? raw.bindings
-      : Array.isArray(raw)
-        ? raw
-        : [];
+    const bindings = ownershipRowsFromPayload(res.payload) || [];
     let n = 0;
     for (const b of bindings) {
       if (!b || typeof b !== 'object') continue;
@@ -1340,6 +1364,10 @@ const withSenderResolveLock = createSerialLockMap();
  */
 async function resolveSenderTerminal(opts = {}) {
   const clientKey = currentClientKey();
+  // A mailbox request resolved its sender once; every later lookup in it
+  // (run-use, the check's --terminal) uses that same one (review 5, B5).
+  const pinned = requestContext.getStore()?.mailboxSender;
+  if (pinned && opts.force !== true) return { handle: pinned, source: 'request', clientKey };
   const signal = currentRequestSignal();
   return withSenderResolveLock(clientKey, () => {
     // A caller cancelled while queued never starts discovery (it could
@@ -2255,7 +2283,12 @@ async function dispatchWorker(args = {}) {
   let workerCapFile = null;
   if (WORKER_ISOLATION.enabled && WORKER_ISOLATION.hmacSecret && dispatchId && taskId) {
     try {
-      const installed = await mintAndInstallWorkerCap({ dispatchId, taskId, handle });
+      // Recorded as provisioning before anything is installed, under the lock
+      // a release holds while it decides whether to purge the shared creds.
+      const installed = await withWorkerCredentialLock(async () => {
+        PROVISIONING.begin(dispatchId);
+        return mintAndInstallWorkerCap({ dispatchId, taskId, handle });
+      });
       workerCapability = installed.capability;
       workerCapFile = installed.path;
       steps.push({ step: 'worker-capability-file', ...installed.meta });
@@ -2368,6 +2401,15 @@ async function dispatchWorker(args = {}) {
       workerCapabilityMinted: Boolean(workerCapability),
     },
   });
+  // The durable row covers the worker from here. If it is not durable, the
+  // marker stays (it lapses with this process) so no other bridge purges.
+  if (workerCapability && dispatchId && ownershipBind?.durable) {
+    try {
+      PROVISIONING.end(dispatchId);
+    } catch (e) {
+      console.error(`WARN: could not clear the provisioning marker of ${dispatchId}: ${e?.message || e}`);
+    }
+  }
 
 
     return {
@@ -2444,13 +2486,8 @@ async function awaitDispatch(args = {}) {
   let ackDropped = null;
 
   async function bindRun() {
-    const res = await runJson(
-      ['orchestration', 'run-use', '--id', runId, '--json'],
-      { timeoutMs: 30_000 },
-    );
+    const { res, ok } = await trackedRunUse(runId, sender.handle);
     useRes = res;
-    const ok = envOk(res) || res.envelope?.error?.code === 'already_bound';
-    if (ok) markRunBound(runId, sender.handle);
     return ok;
   }
 
@@ -2505,14 +2542,20 @@ async function awaitDispatch(args = {}) {
       };
       ack = null;
     }
-    // Retry check without the fenced ack (and after rebind).
-    described = await runJson(buildCheckArgv(null), { timeoutMs: waitMs + 30_000 });
-    env = described.envelope || {};
-    fence =
-      env.error?.code === 'consumer_fenced' ||
-      /consumer_fenced|not run_|fenced consumer|no longer bound/i.test(
-        String(env.error?.message || env.error?.code || ''),
-      );
+    if (currentCallerCancelled()) {
+      // Cancelled while the rebind ran: it settles (the next call waited for
+      // it), but no second consuming read starts for a caller who is gone.
+      log(`await for ${runId}: caller cancelled during the rebind; not retrying the read`);
+    } else {
+      // Retry check without the fenced ack (and after rebind).
+      described = await runJson(buildCheckArgv(null), { timeoutMs: waitMs + 30_000 });
+      env = described.envelope || {};
+      fence =
+        env.error?.code === 'consumer_fenced' ||
+        /consumer_fenced|not run_|fenced consumer|no longer bound/i.test(
+          String(env.error?.message || env.error?.code || ''),
+        );
+    }
     staleInfo = null;
   } else if (staleInfo && ack && !callerGone) {
     const staleAction = decideStaleAckAction({
@@ -2826,14 +2869,20 @@ async function releaseWorker(args = {}) {
       return next;
     },
     // Isolated workers other bridge processes may still run (durable store).
+    // Called under withCredentialLock, which provisioning also holds.
     durableLiveIsolated: async (dispatchId) => {
+      const provisioning = PROVISIONING.live(dispatchId);
+      const unknown = { known: false, ids: provisioning.ids };
+      if (!provisioning.known) return unknown;
       const signer = signerFor(OWNERSHIP_STORE);
-      if (!signer) return { known: false, ids: [] };
+      if (!signer) return unknown;
       const res = await readSignedJsonFile(OWNERSHIP_STORE, signer, { readOnly: true });
-      if (!res.ok) return res.reason === SIGNED_STORE_MISSING ? { known: true, ids: [] } : { known: false, ids: [] };
-      const rows = Array.isArray(res.payload?.bindings) ? res.payload.bindings : [];
-      return { known: true, ids: liveIsolatedSiblings(dispatchId, rows) };
+      if (!res.ok) return res.reason === SIGNED_STORE_MISSING ? provisioning : unknown;
+      const rows = ownershipRowsFromPayload(res.payload);
+      if (!rows) return unknown; // a form this bridge cannot read is not "no workers"
+      return { known: true, ids: [...new Set([...provisioning.ids, ...liveIsolatedSiblings(dispatchId, rows)])] };
     },
+    withCredentialLock: withWorkerCredentialLock,
     purgeWorkerCreds: async (opts = {}) => {
       const did = opts.dispatchId != null ? String(opts.dispatchId).trim() : '';
       const out = { ok: true, cap: null, creds: null };
@@ -3117,6 +3166,17 @@ async function healthPayload({ verbose = false } = {}) {
 }
 
 
+/** Wait (cancellably) for run-use calls a cancelled request left landing. */
+async function settleBindings(clientKey, signal) {
+  if (!bindingGate.size(clientKey)) return;
+  try {
+    await bindingGate.settled(clientKey, signal);
+  } catch (e) {
+    if (e?.name === 'AbortError') throw requestCancelledError();
+    throw e;
+  }
+}
+
 async function callTool(name, args = {}) {
   const a = pickArgs(args);
   let op = TOOL_ALIASES[name] || name;
@@ -3160,8 +3220,9 @@ async function callTool(name, args = {}) {
       // A consuming call that has started runs to completion (its CLI child is
       // not killed: newer Orca marks a returned batch handled), and a batch
       // whose caller went away is kept for this client's next matching call.
-      return withClientOrchLock(clientKey, () => {
+      return withClientOrchLock(clientKey, async () => {
         if (signal?.aborted) throw requestCancelledError(); // never started: nothing consumed
+        await settleBindings(clientKey, signal);
         return mailboxCallWithRedelivery(op, a, clientKey, signal);
       });
     }
@@ -3171,8 +3232,9 @@ async function callTool(name, args = {}) {
     // completion under the lock, detached from the request signal; only the
     // response is dropped. One cancelled while still waiting for the lock
     // never starts.
-    return withClientOrchLock(clientKey, () => {
+    return withClientOrchLock(clientKey, async () => {
       if (signal?.aborted) throw requestCancelledError();
+      await settleBindings(clientKey, signal);
       return runDetachedFromCancel(() => callToolUnlocked(op, a));
     });
   }
@@ -3221,17 +3283,40 @@ function settleClaimOnResponse(key, id, op) {
 }
 
 
-/** Mailbox key from what the call will actually poll (resolved sender, run, types). */
+/**
+ * Mailbox key from what the call will actually poll (resolved sender, run,
+ * types). The sender is resolved ONCE and pinned for the rest of the request
+ * (binding, the consuming read, replay), so the batch is always filed under
+ * the mailbox it came from. A keyable read whose sender cannot be resolved
+ * returns `error` instead: a consuming read without a replay address could
+ * take a batch nobody can get back.
+ * @returns {Promise<{ key: string|null, sender?: string, error?: object }>}
+ */
 async function resolveMailboxKey(op, clientKey, a) {
-  if (!mailboxKey(op, clientKey, a)) return null; // not consuming: no sender lookup
+  if (!mailboxKey(op, clientKey, a)) return { key: null }; // not keyable: no sender lookup
+  let sender;
   try {
-    const sender = await resolveSenderTerminal();
-    if (!sender?.handle) return null;
-    return mailboxKey(op, clientKey, a, { sender: sender.handle, defaultTypes: DEFAULT_WAIT_TYPES });
+    sender = await resolveSenderTerminal();
   } catch (e) {
     if (e?.name === 'AbortError') throw e;
-    return null; // the call itself reports the sender problem
+    return { key: null, error: noSenderForMailbox(op, e) };
   }
+  if (!sender?.handle) return { key: null, error: noSenderForMailbox(op, null) };
+  return {
+    key: mailboxKey(op, clientKey, a, { sender: sender.handle, defaultTypes: DEFAULT_WAIT_TYPES }),
+    sender: sender.handle,
+  };
+}
+
+function noSenderForMailbox(op, e) {
+  return {
+    ok: false,
+    error: {
+      code: 'no_sender_terminal',
+      message: `coordinator terminal not resolved${e ? `: ${String(e?.message || e)}` : ''}; nothing was read from the mailbox`,
+    },
+    next: { action: op, detail: `Re-call ${op}; no message was consumed.` },
+  };
 }
 
 /**
@@ -3265,7 +3350,11 @@ async function mailboxCallWithRedelivery(op, a, clientKey, signal) {
   const consuming = mailboxKey(op, clientKey, a) != null || (op === 'check' && a.all && !a.peek);
   if (!consuming) return callToolUnlocked(op, a); // peek: cancellable, nothing to keep
   const startedAt = Date.now();
-  const key = await resolveMailboxKey(op, clientKey, a);
+  const resolved = await resolveMailboxKey(op, clientKey, a);
+  if (resolved.error) return resolved.error; // nothing started, nothing consumed
+  const key = resolved.key;
+  const store = requestContext.getStore();
+  if (resolved.sender && store) store.mailboxSender = resolved.sender;
   let callArgs = a;
   // A cancelled call on this same mailbox may still be polling Orca. Join it
   // (within our own window): a batch it gets is stashed and handed to us
@@ -3428,15 +3517,7 @@ async function callToolUnlocked(op, a) {
       const sender = await resolveSenderTerminal();
       const bindPlan = planAwaitBindAndAck({ bound: isRunBound(rid, sender.handle), ack });
       if (currentCallerCancelled()) throw requestCancelledError();
-      if (bindPlan.runUse) {
-        const useRes = await runJson(
-          ['orchestration', 'run-use', '--id', rid, '--json'],
-          { timeoutMs: 30_000 },
-        );
-        if (envOk(useRes) || useRes.envelope?.error?.code === 'already_bound') {
-          markRunBound(rid, sender.handle);
-        }
-      }
+      if (bindPlan.runUse) await trackedRunUse(rid, sender.handle);
     }
     try {
       argv = await withSender(argv);
