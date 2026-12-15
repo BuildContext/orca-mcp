@@ -5,6 +5,8 @@
 #   sudo -n /usr/local/lib/orca-mcp/orca-seed-worker-creds seed
 #   sudo -n /usr/local/lib/orca-mcp/orca-seed-worker-creds purge
 #
+# Both verbs hold an exclusive flock on /run/orca-mcp/.seed.lock.
+#
 # `seed` is deliberately overloaded (sudoers is an exact two-verb allowlist
 # and MUST NOT be extended for env_keep or new verbs):
 #   1. process /run/orca-mcp/cap-stage/*.purge  → unlink that dispatch's cap
@@ -54,8 +56,19 @@ assert_stage_file() {
 install_one_cap() {
   local src="$1"
   assert_stage_file "${src}" || { echo "seed: reject staged cap ${src}" >&2; return 1; }
+  # Copy first, then validate and install only that copy: a staged file that
+  # another run consumed meanwhile, or any failed step, never publishes an
+  # empty or partial capability. Every step checks for itself, because this
+  # runs as `install_one_cap … || continue`, where errexit does not apply.
+  local tmp="${CAPS}/.seed.$$"
+  (set -o noclobber; : > "${tmp}") 2>/dev/null || { echo "seed: cap tmp exists" >&2; return 1; }
+  if ! cat -- "${src}" > "${tmp}" || [[ ! -s "${tmp}" ]]; then
+    rm -f -- "${tmp}"
+    echo "seed: could not copy staged cap ${src}" >&2
+    return 1
+  fi
   local parsed
-  parsed="$(python3 - "${src}" <<'PY'
+  if ! parsed="$(python3 - "${tmp}" <<'PY'
 import json, re, sys
 path = sys.argv[1]
 with open(path, "r", encoding="utf-8") as f:
@@ -73,34 +86,45 @@ if not isinstance(cap, str) or len(cap) < 8:
 print(did)
 print(tid)
 PY
-)" || { echo "seed: staged cap JSON invalid: ${src}" >&2; return 1; }
+)"; then
+    rm -f -- "${tmp}"
+    echo "seed: staged cap JSON invalid: ${src}" >&2
+    return 1
+  fi
   local did tid
   did="$(printf '%s\n' "${parsed}" | sed -n '1p')"
   tid="$(printf '%s\n' "${parsed}" | sed -n '2p')"
-  safe_id "${did}" && safe_id "${tid}" || { echo "seed: unsafe id in ${src}" >&2; return 1; }
+  if ! { safe_id "${did}" && safe_id "${tid}"; }; then
+    rm -f -- "${tmp}"
+    echo "seed: unsafe id in ${src}" >&2
+    return 1
+  fi
 
   local dest="${CAPS}/${did}.json"
-  local tmp="${CAPS}/.${did}.seed.$$"
-  (set -o noclobber; : > "${tmp}") 2>/dev/null || { echo "seed: cap tmp exists" >&2; return 1; }
-  cat -- "${src}" > "${tmp}"
-  chown "${WORKER_UID}:${WORKER_GID}" "${tmp}"
-  chmod 0600 "${tmp}"
-  mv -f -- "${tmp}" "${dest}"
+  if ! { chown "${WORKER_UID}:${WORKER_GID}" "${tmp}" && chmod 0600 "${tmp}" && mv -f -- "${tmp}" "${dest}"; }; then
+    rm -f -- "${tmp}"
+    echo "seed: could not install ${dest}" >&2
+    return 1
+  fi
 
   local ptr="${CAPS}/by-task/${tid}"
   local ptrtmp="${CAPS}/by-task/.${tid}.seed.$$"
   (set -o noclobber; : > "${ptrtmp}") 2>/dev/null || { echo "seed: by-task tmp exists" >&2; return 1; }
-  printf '%s\n' "${did}" > "${ptrtmp}"
-  chown "${WORKER_UID}:${WORKER_GID}" "${ptrtmp}"
-  chmod 0600 "${ptrtmp}"
-  mv -f -- "${ptrtmp}" "${ptr}"
+  if ! { printf '%s\n' "${did}" > "${ptrtmp}" && chown "${WORKER_UID}:${WORKER_GID}" "${ptrtmp}" \
+      && chmod 0600 "${ptrtmp}" && mv -f -- "${ptrtmp}" "${ptr}"; }; then
+    rm -f -- "${ptrtmp}"
+    echo "seed: could not write ${ptr}" >&2
+    return 1
+  fi
 
   local curtmp="${HOME_CAP_DIR}/.current-cap.seed.$$"
   (set -o noclobber; : > "${curtmp}") 2>/dev/null || { echo "seed: current-cap tmp exists" >&2; return 1; }
-  cat -- "${dest}" > "${curtmp}"
-  chown "${WORKER_UID}:${WORKER_GID}" "${curtmp}"
-  chmod 0600 "${curtmp}"
-  mv -f -- "${curtmp}" "${HOME_CAP_DIR}/current-cap.json"
+  if ! { cat -- "${dest}" > "${curtmp}" && [[ -s "${curtmp}" ]] && chown "${WORKER_UID}:${WORKER_GID}" "${curtmp}" \
+      && chmod 0600 "${curtmp}" && mv -f -- "${curtmp}" "${HOME_CAP_DIR}/current-cap.json"; }; then
+    rm -f -- "${curtmp}"
+    echo "seed: could not write current-cap.json" >&2
+    return 1
+  fi
 
   echo "seed: cap ${dest}"
 }
@@ -208,10 +232,27 @@ purge() {
   echo "purge: ${DEST_AUTH}"
 }
 
-[[ "$(id -u)" -eq 0 ]] || { echo "seed: must run as root" >&2; exit 77; }
-[[ $# -eq 1 ]] || usage
-case "$1" in
-  seed) seed ;;
-  purge) purge ;;
-  *) usage ;;
-esac
+# One seed/purge at a time: concurrent runs (a dispatch and a release from
+# different bridge processes) would otherwise consume the same staged file.
+with_seed_lock() {
+  install -d -m 0755 -o root -g root "${CAP_ROOT}"
+  local lock="${CAP_ROOT}/.seed.lock"
+  [[ ! -L "${lock}" ]] || { echo "seed: lock path is a symlink" >&2; exit 70; }
+  exec 9>>"${lock}"
+  flock -x -w 120 9 || { echo "seed: could not take ${lock}" >&2; exit 75; }
+}
+
+main() {
+  [[ "$(id -u)" -eq 0 ]] || { echo "seed: must run as root" >&2; exit 77; }
+  [[ $# -eq 1 ]] || usage
+  case "$1" in
+    seed) with_seed_lock; seed ;;
+    purge) with_seed_lock; purge ;;
+    *) usage ;;
+  esac
+}
+
+# Runs only when executed (sudo); tests source the functions.
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi

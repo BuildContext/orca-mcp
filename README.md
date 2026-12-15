@@ -93,7 +93,7 @@ MCP clients cannot natively control Orca. Shelling out to the CLI works only whe
   - `health` — Orca reachability + bridge version
   - `dispatch` — create worktree / inject agent + auto `worker_done` contract
   - `await` — poll orchestration inbox (empty/timeout = re-call, not failure)
-  - `release` — settle worker (safe against coordinator-sender close). With worker isolation it revokes that worker's capability but does **not** remove the shared worker credentials; see the CHANGELOG ("Changed")
+  - `release` — settle worker (safe against coordinator-sender close). With worker isolation, a release that closes the worker's tab deletes that worker's capability file (a token the worker already read stays valid until it expires); it does **not** remove the shared worker credentials. See the CHANGELOG ("Changed")
   - `guide` — coordinator discipline (also in [`COORDINATOR.md`](./COORDINATOR.md))
   - `check` / `cli` — lower-level inbox + raw CLI (with handoff guards)
 - **Capability toolsets** (`status` / `dispatch` / `admin`) — opt-in restriction via env/flag; **default = all enabled**
