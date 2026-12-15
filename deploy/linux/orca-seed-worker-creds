@@ -88,7 +88,8 @@ take_lock() {
   flock -w "${ORCA_SEED_LOCK_WAIT_SEC:-60}" 9 || { echo "seed: another seed/purge run holds ${LOCK_FILE}" >&2; exit 75; }
 }
 
-is_released() { [[ -e "${RELEASED}/$1" ]]; }
+UNCONFIRMED_RELEASES=" "
+is_released() { [[ -e "${RELEASED}/$1" || "${UNCONFIRMED_RELEASES}" == *" $1 "* ]]; }
 
 # Copy src into a new temp file in dest's directory, then rename over dest.
 # Any failed step removes the temp and fails: dest is never replaced by an
@@ -146,6 +147,10 @@ PY
 
   # Released: never installed again with its old capability.
   if is_released "${did}"; then
+    if [[ "${UNCONFIRMED_RELEASES}" == *" ${did} "* ]]; then
+      echo "seed: dispatch ${did} has a pending release; staged capability not installed" >&2
+      return 1
+    fi
     echo "seed: dispatch ${did} was released; staged capability dropped" >&2
     return 2
   fi
@@ -165,8 +170,12 @@ PY
 remove_one_cap() {
   local did="$1"
   safe_id "${did}" || return 1
-  # Tombstone first: from here on no run installs this dispatch again.
-  : > "${RELEASED}/${did}"
+  # Tombstone first: from here on no run installs this dispatch again. If it
+  # cannot be written, nothing is removed and the release is not confirmed.
+  if ! { : > "${RELEASED}/${did}"; } 2>/dev/null || [[ ! -e "${RELEASED}/${did}" ]]; then
+    echo "seed: cannot record the release of ${did}; release marker kept" >&2
+    return 1
+  fi
   rm -f -- "${STAGE}/${did}.json"
   rm -f -- "${CAPS}/${did}.json"
   local ptr
@@ -188,8 +197,10 @@ process_purge_markers() {
     [[ -f "${marker}" && ! -L "${marker}" ]] || continue
     local did
     did="$(tr -d '[:space:]' < "${marker}")"
-    if safe_id "${did}"; then
-      remove_one_cap "${did}" || true
+    if safe_id "${did}" && ! remove_one_cap "${did}"; then
+      # Kept for the next run; this run installs nothing for it and fails.
+      UNCONFIRMED_RELEASES+=" ${did} "
+      continue
     fi
     rm -f -- "${marker}"
   done
@@ -203,9 +214,13 @@ install_staged_caps() {
     [[ -e "${src}" ]] || continue
     local rc=0
     install_one_cap "${src}" || rc=$?
-    # Installed, or for a released dispatch: the staged file is done.
-    [[ "${rc}" -eq 0 || "${rc}" -eq 2 ]] && rm -f -- "${src}"
+    # Installed, or for a released dispatch: the staged file is done. A
+    # rejected file stays and never affects the other dispatches.
+    if [[ "${rc}" -eq 0 || "${rc}" -eq 2 ]]; then
+      rm -f -- "${src}"
+    fi
   done
+  return 0
 }
 
 assert_source() {
@@ -239,6 +254,10 @@ seed() {
   install_staged_caps
   drop_legacy_default
   seed_auth
+  if [[ "${UNCONFIRMED_RELEASES}" != " " ]]; then
+    echo "seed: release not confirmed for:${UNCONFIRMED_RELEASES}" >&2
+    exit 74
+  fi
 }
 
 purge_all_caps() {
@@ -248,7 +267,9 @@ purge_all_caps() {
   find "${CAPS}" -mindepth 1 -maxdepth 2 -path "${RELEASED}" -prune -o \( -type f -o -type l \) -print0 2>/dev/null |
     xargs -0 rm -f -- 2>/dev/null || true
   drop_legacy_default
-  find "${STAGE}" -mindepth 1 -maxdepth 1 \( -type f -o -type l \) -delete 2>/dev/null || true
+  # Staged capabilities only: a release marker that arrived after the marker
+  # pass above stays for the seed run waiting on the lock.
+  find "${STAGE}" -mindepth 1 -maxdepth 1 -name '*.json' \( -type f -o -type l \) -delete 2>/dev/null || true
   echo "purge: worker-caps"
 }
 
@@ -259,6 +280,10 @@ purge() {
   purge_all_caps
   rm -f -- "${DEST_AUTH}"
   echo "purge: ${DEST_AUTH}"
+  if [[ "${UNCONFIRMED_RELEASES}" != " " ]]; then
+    echo "purge: release not confirmed for:${UNCONFIRMED_RELEASES}" >&2
+    exit 74
+  fi
 }
 
 [[ "$(id -u)" -eq 0 || ( -n "${ORCA_SEED_TEST_ROOT:-}" ) ]] || { echo "seed: must run as root" >&2; exit 77; }

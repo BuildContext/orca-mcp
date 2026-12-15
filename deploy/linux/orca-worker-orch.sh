@@ -12,42 +12,54 @@
 set -euo pipefail
 
 find_cap_file() {
+  # Only this worker's own capability: there is no shared default. Roots are
+  # overridable for the unit tests only (this runs as the worker, never root).
+  local caps="${ORCA_WORKER_CAP_ROOT:-/run/orca-mcp/worker-caps}"
+  local proc="${ORCA_WORKER_PROC_ROOT:-/proc}"
+  local id_re='^[A-Za-z0-9._:-]{1,128}$'
   if [[ -n "${ORCA_WORKER_CAP_FILE:-}" && -r "${ORCA_WORKER_CAP_FILE}" ]]; then
     printf '%s\n' "${ORCA_WORKER_CAP_FILE}"
     return 0
   fi
-  # This worker's own capability, found through its task (no shared default).
-  local tid="${ORCA_WORKER_TASK_ID:-}"
-  if [[ -n "${tid}" && "${tid}" =~ ^[A-Za-z0-9._:-]{1,128}$ && -r "/run/orca-mcp/worker-caps/by-task/${tid}" ]]; then
-    local tdid
-    tdid="$(tr -d '[:space:]' < "/run/orca-mcp/worker-caps/by-task/${tid}")"
-    if [[ "${tdid}" =~ ^[A-Za-z0-9._:-]{1,128}$ && -r "/run/orca-mcp/worker-caps/${tdid}.json" ]]; then
-      printf '%s\n' "/run/orca-mcp/worker-caps/${tdid}.json"
-      return 0
-    fi
-  fi
+  by_dispatch() { [[ "$1" =~ ${id_re} && -r "${caps}/$1.json" ]] && printf '%s\n' "${caps}/$1.json"; }
+  by_task() {
+    [[ "$1" =~ ${id_re} && -r "${caps}/by-task/$1" ]] || return 1
+    local did
+    did="$(tr -d '[:space:]' < "${caps}/by-task/$1")"
+    by_dispatch "${did}"
+  }
+  # 1. An explicit --dispatch-id / --task-id in this command.
   local prev="" a
   for a in "$@"; do
-    if [[ "${prev}" == "--dispatch-id" && -n "${a}" && "${a}" =~ ^[A-Za-z0-9._:-]{1,128}$ ]]; then
-      local f="/run/orca-mcp/worker-caps/${a}.json"
-      if [[ -r "${f}" ]]; then
-        printf '%s\n' "${f}"
-        return 0
-      fi
-    fi
-    if [[ "${prev}" == "--task-id" && -n "${a}" && "${a}" =~ ^[A-Za-z0-9._:-]{1,128}$ ]]; then
-      local ptr="/run/orca-mcp/worker-caps/by-task/${a}"
-      if [[ -r "${ptr}" ]]; then
-        local did
-        did="$(tr -d '[:space:]' < "${ptr}")"
-        local f="/run/orca-mcp/worker-caps/${did}.json"
-        if [[ -r "${f}" ]]; then
-          printf '%s\n' "${f}"
-          return 0
-        fi
-      fi
-    fi
+    if [[ "${prev}" == "--dispatch-id" ]] && by_dispatch "${a}"; then return 0; fi
+    if [[ "${prev}" == "--task-id" ]] && by_task "${a}"; then return 0; fi
     prev="${a}"
+  done
+  # 2. The task the launch wrapper exported (kept when it ran as root).
+  if [[ -n "${ORCA_WORKER_TASK_ID:-}" ]] && by_task "${ORCA_WORKER_TASK_ID}"; then return 0; fi
+  # 3. The task in the launch wrapper's own argv: `sudo -u` drops the
+  #    environment, but the wrapper (orca-omp-as-worker.sh --task-id T agent)
+  #    is an ancestor of every process the agent starts.
+  local pid="${PPID}" hops=0 line want
+  while [[ "${pid}" =~ ^[0-9]+$ && "${pid}" -gt 1 && "${hops}" -lt 64 ]]; do
+    if [[ -r "${proc}/${pid}/cmdline" ]]; then
+      want=0 prev=""
+      while IFS= read -r line; do
+        if [[ "${want}" -eq 0 ]]; then
+          [[ "${line}" == */orca-omp-as-worker.sh ]] && want=1
+          continue
+        fi
+        # wrapper flags come before the agent name
+        if [[ "${prev}" == "--task-id" ]]; then
+          by_task "${line}" && return 0
+          break
+        fi
+        [[ "${line}" == --task-id ]] || { [[ "${line}" == --* && "${line}" != -- ]] || break; }
+        prev="${line}"
+      done < <(tr '\0' '\n' < "${proc}/${pid}/cmdline" 2>/dev/null)
+    fi
+    pid="$(awk '/^PPid:/ {print $2; exit}' "${proc}/${pid}/status" 2>/dev/null)" || break
+    hops=$((hops + 1))
   done
   return 1
 }
