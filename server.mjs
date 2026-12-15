@@ -75,7 +75,14 @@ import {
   resolveCliPolicyConfig,
 } from './lib/cli-policy.mjs';
 import { createToolsetGate } from './lib/toolsets.mjs';
-import { createRedeliveryStash, mailboxKey, hasMailboxDelivery } from './lib/redelivery.mjs';
+import {
+  createRedeliveryStash,
+  mailboxKey,
+  hasMailboxDelivery,
+  createInflightConsumers,
+  raceAbort,
+  waitSettledWithin,
+} from './lib/redelivery.mjs';
 import { withFileLock } from './lib/file-lock.mjs';
 import { resolveOrcaBinary, buildChildPath } from './lib/host-paths.mjs';
 import { resolveAwaitWindow, resolveMaxOutputChars } from './lib/limits.mjs';
@@ -187,6 +194,16 @@ import {
   bindHttpRequestAbort,
 } from './lib/await-lifecycle.mjs';
 import { hardenIsolatedWorktree, inferExpectedGitdir } from './lib/worktree-acl.mjs';
+import { toolCallPayload, isFailedToolResult } from './lib/tool-result.mjs';
+import {
+  AGENT_SURFACE_ARGS,
+  worktreeCreateAgentHandle,
+  worktreeCreateLaunchKind,
+  worktreeCreateLocation,
+  isUnknownFlagRejection,
+  coordinatorWorktreeSelector,
+  hintNeedsRepoList,
+} from './lib/orca-placement.mjs';
 
 const execFile = promisify(execFileCb);
 
@@ -1422,7 +1439,30 @@ function requestCancelledError() {
   return err;
 }
 
-async function resolveSenderTerminalUnshared({ force = false } = {}) {
+/**
+ * Repo the client last dispatched into, per client. A coordinator tab created
+ * later goes there (after ORCA_BRIDGE_DEFAULT_REPO), never into whatever
+ * project `worktree list` happens to show first.
+ */
+const senderRepoHints = new Map();
+
+function noteSenderRepoHint(clientKey, repo) {
+  const r = String(repo || '').trim();
+  if (r) senderRepoHints.set(clientKey, r);
+}
+
+/** Worktree selector for a new coordinator tab, or null (with the reason). */
+async function coordinatorPlacement(clientKey) {
+  const hintRepo = senderRepoHints.get(clientKey) || '';
+  let repos = [];
+  if (!DEFAULT_REPO && hintNeedsRepoList(hintRepo)) {
+    const rl = await runJson(['repo', 'list', '--json'], { timeoutMs: 20_000, injectSender: false });
+    repos = envOk(rl) ? (rl.envelope?.result?.repos || []) : [];
+  }
+  return coordinatorWorktreeSelector({ defaultRepo: DEFAULT_REPO, hintRepo, repos });
+}
+
+async function resolveSenderTerminalUnshared({ force = false, create = true } = {}) {
   const clientKey = currentClientKey();
   const clientTitle = senderTitleForClient(SENDER_TERMINAL_TITLE, clientKey);
   const cached = senderCaches.get(clientKey);
@@ -1517,32 +1557,24 @@ async function resolveSenderTerminalUnshared({ force = false } = {}) {
     }
   }
 
+  // A read-only caller (health) only discovers; the coordinator tab is made
+  // by the first orchestration call, which knows the repository in play.
+  if (!create) return null;
+
   // No discovery of random live terminals (mechanism A root cause: mid-wave recreate).
   // Create a durable coordinator shell tab dedicated to this client — once, then pin.
-  let worktreeSel = null;
-  if (DEFAULT_REPO) {
-    worktreeSel = DEFAULT_REPO.includes(':')
-      ? DEFAULT_REPO
-      : (DEFAULT_REPO.startsWith('/') ? `path:${DEFAULT_REPO}` : DEFAULT_REPO);
-  } else {
-    const wtl = await runJson(['worktree', 'list', '--limit', '50', '--json'], {
-      timeoutMs: 20_000,
-      injectSender: false,
-    });
-    const wts = envOk(wtl) ? (wtl.envelope?.result?.worktrees || []) : [];
-    const main = wts.find((w) => w.isMainWorktree) || wts[0];
-    if (main?.path) worktreeSel = `path:${main.path}`;
-    else if (main?.worktreeId) worktreeSel = `id:${main.worktreeId}`;
-  }
-
-  if (!worktreeSel) {
+  // Placement: ORCA_BRIDGE_DEFAULT_REPO, else the repo this client dispatches
+  // into. Never the first worktree Orca lists (an unrelated project).
+  const placement = await coordinatorPlacement(clientKey);
+  if (!placement) {
     throw new Error(
-      'no_sender_terminal: no live Orca terminal and cannot create coordinator. ' +
-      'Create any Orca terminal on this host, set ORCA_BRIDGE_SENDER_TERMINAL=term_…, ' +
-      'or set ORCA_BRIDGE_DEFAULT_REPO so the bridge can create ' +
-      `${clientTitle}.`,
+      'no_sender_terminal: no coordinator tab yet and no repository to create it in. ' +
+      'Dispatch with repo (it is created there), set ORCA_BRIDGE_DEFAULT_REPO, ' +
+      `or set ORCA_BRIDGE_SENDER_TERMINAL=term_… (title ${clientTitle}).`,
     );
   }
+  const worktreeSel = placement.selector;
+  log(`creating coordinator tab ${clientTitle} in ${worktreeSel} (${placement.source})`);
 
   const created = await runJson(
     [
@@ -1866,6 +1898,8 @@ async function dispatchWorker(args = {}) {
   const baseBranch = args.base_branch != null ? String(args.base_branch).trim() : '';
   const runIdProvided = args.run_id != null && String(args.run_id).trim() !== '';
   let runId = runIdProvided ? String(args.run_id).trim() : '';
+  // A coordinator tab this dispatch has to create goes into this repo.
+  noteSenderRepoHint(currentClientKey(), repo);
 
   const steps = [];
 
@@ -1960,6 +1994,7 @@ async function dispatchWorker(args = {}) {
   let worktreePath = null;
   let worktreeId = null;
   let workerLaunchCommand = null;
+  let launchKind = null;
 
   const isolationPlan = planIsolatedAgentPlacement(
     {
@@ -2157,7 +2192,15 @@ async function dispatchWorker(args = {}) {
     if (setup) wtArgv.push('--setup', setup);
     if (baseBranch) wtArgv.push('--base-branch', baseBranch);
 
-    const wtRes = await runJson(wtArgv, { timeoutMs: WORKER_START_TIMEOUT_MS });
+    // Orca ≥1.4 starts `--agent` per the user's Chat | CLI setting; a chat
+    // has no terminal to inject into, so ask for a terminal explicitly. An
+    // Orca without --surface refuses it while parsing (nothing created yet):
+    // retry once without it.
+    let wtRes = await runJson([...wtArgv, ...AGENT_SURFACE_ARGS], { timeoutMs: WORKER_START_TIMEOUT_MS });
+    if (isUnknownFlagRejection(wtRes, AGENT_SURFACE_ARGS[0])) {
+      steps.push({ step: 'worktree-create', note: 'orca has no --surface; retrying without it', ok: false });
+      wtRes = await runJson(wtArgv, { timeoutMs: WORKER_START_TIMEOUT_MS });
+    }
     steps.push({ step: 'worktree-create', ...wtRes });
     if (!envOk(wtRes)) {
       return {
@@ -2170,23 +2213,30 @@ async function dispatchWorker(args = {}) {
       };
     }
     const wr = wtRes.envelope?.result || {};
-    handle =
-      pick(wr, 'agentTerminalHandle') ||
-      pick(wr.startupTerminal, 'handle') ||
-      pick(wr, 'handle') ||
-      '';
-    worktreePath = pick(wr, 'path') || pick(wr.worktree, 'path') || null;
-    worktreeId = pick(wr, 'id') || null;
+    handle = worktreeCreateAgentHandle(wr);
+    launchKind = worktreeCreateLaunchKind(wr);
+    const loc = worktreeCreateLocation(wr);
+    worktreePath = loc.path;
+    worktreeId = loc.id;
   }
 
-    if (!handle) {
+  if (!handle) {
     return {
       ok: false,
       stage: 'place-agent',
       run_id: runId,
       task_id: taskId,
-      error: 'no agent terminal handle after create',
+      worktree: worktreePath,
+      error: launchKind && launchKind !== 'terminal'
+        ? `no agent terminal handle after create: Orca started the agent as "${launchKind}", not in a terminal`
+        : 'no agent terminal handle after create',
+      ...(launchKind ? { launch_kind: launchKind } : {}),
       steps,
+      next: {
+        action: 'fix',
+        detail: 'The worktree was created but no worker terminal is attached. Retry with worktree:"current" and repo:"path:<that worktree>", ' +
+          'or set Orca to start agents in a terminal. Do not dispatch into a new worktree again until this is fixed.',
+      },
     };
   }
 
@@ -2976,7 +3026,15 @@ async function healthPayload({ verbose = false } = {}) {
   const versionOk = versionGte(VERSION, MIN_BRIDGE_VERSION);
   let sender = null;
   try {
-    sender = await resolveSenderTerminal();
+    // Health is observational: find the coordinator tab, never create one.
+    sender = await resolveSenderTerminal({ create: false });
+    if (!sender) {
+      sender = {
+        ok: false,
+        pending: true,
+        note: 'no coordinator tab yet; the first dispatch creates it in its repository (or ORCA_BRIDGE_DEFAULT_REPO)',
+      };
+    }
   } catch (e) {
     if (e?.name === 'AbortError') throw e;
     sender = { ok: false, error: String(e?.message || e) };
@@ -3217,10 +3275,40 @@ async function resolveMailboxKey(op, clientKey, a) {
  *    is applied; its outcome is attached to a replayed batch (`ack_result`),
  *    and anything new it returns is queued behind the stashed batch.
  */
+/**
+ * Consuming calls whose caller cancelled while they still run. The client's
+ * orch lock is released at the cancel (the call itself goes on, detached), so
+ * the next call never queues behind the rest of a dead caller's window.
+ */
+const inflightConsumers = createInflightConsumers();
+
+/** The wait window a mailbox call asks for, clamped like await/check do. */
+function mailboxWindowMs(a) {
+  const n = Number(a.waitMs ?? AWAIT_WINDOW.defaultMs);
+  return Math.min(Math.max(Number.isFinite(n) ? n : AWAIT_WINDOW.defaultMs, 0), AWAIT_WINDOW.maxMs);
+}
+
 async function mailboxCallWithRedelivery(op, a, clientKey, signal) {
   const consuming = mailboxKey(op, clientKey, a) != null || (op === 'check' && a.all && !a.peek);
   if (!consuming) return callToolUnlocked(op, a); // peek: cancellable, nothing to keep
+  const startedAt = Date.now();
   const key = await resolveMailboxKey(op, clientKey, a);
+  let callArgs = a;
+  // A cancelled call on this same mailbox may still be polling Orca. Join it
+  // (within our own window): a batch it gets is stashed and handed to us
+  // below. Running a second consumer beside it would only race it.
+  const running = key ? inflightConsumers.get(key) : null;
+  if (running) {
+    const windowMs = mailboxWindowMs(a);
+    const outcome = await waitSettledWithin(running, windowMs, signal);
+    log(`${op} joined a cancelled ${op} still polling this mailbox (${outcome}) (${key})`);
+    if (!mailboxRedelivery.has(key) && windowMs > 0) {
+      // Poll for what is left of our window; when it is spent, one immediate
+      // (no --wait) read so the call still ends within its window.
+      const left = windowMs - (Date.now() - startedAt);
+      callArgs = { ...a, waitMs: left >= 1_000 ? left : 0 };
+    }
+  }
   const hasAck = a.ack != null && String(a.ack).trim() !== '';
   if (key && mailboxRedelivery.has(key)) {
     let fresh = null;
@@ -3243,11 +3331,30 @@ async function mailboxCallWithRedelivery(op, a, clientKey, signal) {
     // Another process drained it meanwhile: never run the ack a second time.
     if (fresh) return fresh;
   }
-  const result = await runDetachedFromCancel(() => callToolUnlocked(op, a));
+  // The CLI call runs to completion even if the caller cancels (Orca may
+  // already have marked the batch handled); the caller's wait does not.
+  let stashed = false;
+  const stashForCancelledCaller = (result) => {
+    if (stashed || !key || !hasMailboxDelivery(result)) return;
+    stashed = true;
+    mailboxRedelivery.put(key, result);
+    log(`kept a ${op} batch whose caller cancelled, for re-delivery (${key})`);
+  };
+  const work = (async () => {
+    const result = await runDetachedFromCancel(() => callToolUnlocked(op, callArgs));
+    if (signal?.aborted) stashForCancelledCaller(result);
+    return result;
+  })();
+  if (key && signal && !signal.aborted) {
+    const onAbort = () => { inflightConsumers.track(key, work); };
+    signal.addEventListener('abort', onAbort, { once: true });
+    work.then(() => signal.removeEventListener('abort', onAbort), () => signal.removeEventListener('abort', onAbort));
+  }
+  // On cancel this rejects at once: the lock is released while `work` goes on.
+  const result = await raceAbort(work, signal);
   if (key && hasMailboxDelivery(result)) {
     if (signal?.aborted) {
-      mailboxRedelivery.put(key, result);
-      log(`kept a ${op} batch whose caller cancelled, for re-delivery (${key})`);
+      stashForCancelledCaller(result);
     } else if (Array.isArray(requestContext.getStore()?.responseHooks)) {
       // The transport reports the write: keep a copy until it is out.
       const id = mailboxRedelivery.putClaimed(key, result);
@@ -3536,7 +3643,10 @@ async function handleRpc(msg, { sessionId } = {}) {
       try {
         const result = await callTool(toolName, toolArgs);
         const durationMs = Date.now() - started;
-        log(`tool ${toolName} action=${action} ok ${durationMs}ms`);
+        const failedCode = isFailedToolResult(result)
+          ? String(result.error?.code || result.code || result.stage || result.mode || 'ok:false')
+          : null;
+        log(`tool ${toolName} action=${action} ${failedCode ? `FAILED ${failedCode}` : 'ok'} ${durationMs}ms`);
         try {
           auditLog.appendEvent({
             tool: toolName || 'orca',
@@ -3549,15 +3659,9 @@ async function handleRpc(msg, { sessionId } = {}) {
         } catch (ae) {
           log(`audit append WARN ${ae.message || ae}`);
         }
-        // Back-compat: existing coordinators parse content[0].text JSON.
-        const payload = {
-          content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
-          isError: false,
-        };
-        // structuredContent for health + await (outputSchema on tool).
-        if (STRUCTURED_OUTPUT_ACTIONS.has(action) && result && typeof result === 'object') {
-          payload.structuredContent = result;
-        }
+        // structuredContent for health + await (outputSchema on tool); a
+        // payload with ok:false is a tool error (isError) for MCP clients.
+        const payload = toolCallPayload(result, { structured: STRUCTURED_OUTPUT_ACTIONS.has(action) });
         return {
           response: rpcResult(id, payload),
           sessionId,
@@ -4224,7 +4328,10 @@ function startStdioServer() {
     try { rl.close(); } catch { /* already closed */ }
     // Drain in-flight RPC and flush their responses before exit, so a client
     // that closed stdin after its last request still gets whole NDJSON lines.
+    // Cancelled consuming calls still polling Orca finish too, so a batch
+    // they take is stashed for re-delivery instead of lost with the process.
     Promise.allSettled([...inflight.values()].map((x) => x.promise))
+      .then(() => inflightConsumers.settledAll())
       .then(() => stdoutFlushed())
       .finally(() => process.exit(0));
   };

@@ -300,7 +300,7 @@ Cascade → MCP servers → add a stdio server with the **Standard config** fiel
 | --- | --- | --- |
 | `ORCA_BRIDGE_TOKEN` | **yes** (≥16 chars) | Master token — proves the local host may drive the bridge (same secret HTTP mode uses) |
 | `ORCA_CLI_COMMAND` | no | Override `orca` binary (Linux headless often `orca-ide`) |
-| `ORCA_BRIDGE_DEFAULT_REPO` | no | Default `--repo` for `dispatch` |
+| `ORCA_BRIDGE_DEFAULT_REPO` | no | Default `--repo` for `dispatch`; also where the coordinator tab is created (else the repo of the first dispatch) |
 | `ORCA_BRIDGE_DEFAULT_AGENT` | no | Default agent (default `omp`) |
 | `ORCA_BRIDGE_SENDER_TERMINAL` / `ORCA_BRIDGE_FROM` | no | Pin orchestration sender handle |
 | `ORCA_BRIDGE_SENDER_TITLE` | no | Title for auto-created coordinator tabs |

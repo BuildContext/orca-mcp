@@ -24,6 +24,27 @@
     shorten/shrink the built-in limits).
   - `health` reports `orcaBinarySource`.
 
+### Fixed (live check against Orca 1.4.308)
+
+- `dispatch` into a new worktree failed with "no agent terminal handle after
+  create": Orca 1.4 reports the agent in `result.launch.outcome.handle` and
+  starts `--agent` per the user's Chat | CLI setting. The bridge now asks for
+  `--surface terminal` (retrying once without it on an Orca that does not
+  know the flag) and reads the new field; a chat launch is reported as such.
+- A tool result with `ok: false` (failed dispatch, ownership denial,
+  runtime_unavailable, …) is now an MCP tool error (`isError: true`); the
+  stderr log says `FAILED <code>` instead of `ok`.
+- `release` closes the worker tab when `worker-release` answers
+  `retained` / `no_owned_resource` (inject path: Orca owns no process),
+  instead of reporting success and leaving the tab open.
+- A cancelled consuming `await`/`check` no longer holds the client's orch
+  lock for the rest of its window: the lock is released at the cancel while
+  the CLI read finishes detached; the next identical call joins it (within
+  its own window) and gets its batch (`redelivered: true`). EOF still drains it.
+- The coordinator tab is created in `ORCA_BRIDGE_DEFAULT_REPO`, else in the
+  repository being dispatched into — never in the first project Orca lists.
+  `health` only discovers it and never creates one.
+
 ### Fixed (review of the stdio hardening)
 
 - npm package: `lib/await-summary.mjs` was missing from `files`, so a

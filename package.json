@@ -71,6 +71,8 @@
     "lib/doctor.mjs",
     "lib/stdio-session.mjs",
     "lib/limits.mjs",
+    "lib/orca-placement.mjs",
+    "lib/tool-result.mjs",
     "scripts/",
     "docs/",
     "COORDINATOR.md",
