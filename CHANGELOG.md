@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Changed
+
+- **`release` no longer removes the shared worker credentials.** In 0.3.6 a release with worker isolation ran the seed helper's host-wide `purge` (the provider credential plus every worker capability) unless another isolated worker was `running`. A release cannot prove that no other worker, in this or another bridge process, still needs them, and three review rounds found ways for it to delete a live worker's credentials. Release now revokes only the released dispatch's own worker capability (`credential_purge.cap`) and reports `credential_purge.creds: { skipped: "shared_credentials_kept_on_release" }`. The shared credential stays on the worker account until an operator runs `sudo -n /usr/local/lib/orca-mcp/orca-seed-worker-creds purge` with no workers running. Safe automatic cleanup is planned as a separate change.
+
 ### Added
 
 - **Claude Desktop / cloud-relay hardening for `--stdio`.**
@@ -26,16 +30,14 @@
 
 ### Fixed (fifth review)
 
-- Releasing a worker no longer deletes the shared credentials of a worker another bridge is still provisioning. A dispatch now records a provisioning marker under a cross-process credential lock before it installs the capability, and clears it once the ownership row is durable. A release inspects the markers, the ownership store and its own registry, and purges, under the same lock. A marker whose process is gone is ignored.
-- Workers recorded by v0.3.6 (no isolation fields) count as live for the shared-credential decision. An ownership store that cannot be read (only `ENOENT` is "missing"; `EACCES` is unreadable) or is in an unrecognized form makes the view unknown, so only the released worker's capability is purged. The store is decoded the same way hydration decodes it (`{bindings}` or a bare list).
-- `release` with a dispatch and a handle that no recorded binding links refuses (`dispatch_handle_mismatch`, reason `pair_unproven`) unless Orca confirms the handle is that dispatch's worker. The binding authorized at the start is carried through: if the dispatch's record changes while the close or purge runs, nothing is marked released (`binding_changed`).
+- A signed store that cannot be read because of permissions (`EACCES`) is reported as unreadable; only `ENOENT` means missing.
+- `release` with a dispatch and a handle that no recorded binding links refuses (`dispatch_handle_mismatch`, reason `pair_unproven`) unless Orca confirms the handle is that dispatch's worker. A lookup by task counts only if Orca's answer names the requested dispatch. The binding authorized at the start, taken before anything is awaited, is checked again before `worker-release`, the close, the capability revocation and the record; if it changed (including a handle that was empty and is now another one), nothing more is done and nothing is marked released (`binding_changed`).
 - A cancel that arrives while a fenced `await` is rebinding no longer lets a newer call bind first: the client's next orchestration call waits until that `run-use` settles. The cancelled await starts no retry read.
-- A consuming `await`/`check` resolves the coordinator terminal once and uses it for binding, the read and the replay key. If that lookup fails, it returns `no_sender_terminal` and reads nothing, instead of consuming a batch it could not replay.
+- A consuming `await`/`check` resolves the coordinator terminal once and uses it for binding, the read and the replay key. If that lookup fails, it reads nothing and returns `no_sender_terminal`, or `runtime_unavailable` when Orca itself cannot be reached, instead of consuming a batch it could not replay.
 
 ### Fixed (fourth review)
 
 - `release` with a dispatch id and a terminal handle of two different workers is refused (`dispatch_handle_mismatch`) before anything runs; it no longer closes worker B and records worker A as released. A dispatch-only release closes the dispatch's own bound tab. A `retained` answer with no tab to close is reported as `worker_retained_no_handle` instead of success.
-- Releasing one isolated worker no longer purges the shared worker credentials while another isolated worker is not released yet (any status, including `question`), in this bridge or, per the durable ownership store, in another bridge process. If that store cannot be read, shared credentials are kept and only the released dispatch's capability is removed.
 - A handle-only release is persisted against the dispatch bound to that tab. Release reports `ownership_durable:false` unless that specific dispatch reached the durable store as released.
 - An await on one run no longer moves its liveness counters onto, or writes its run id into, another run's dispatch. A dispatch's `runId`, `taskId` and `terminalHandle` cannot be changed once set.
 - Ownership writes: a conflict verified against the durable store is followed even when writing another row fails, a successful write no longer drops a newer queued version of the same dispatch (a release queued meanwhile), and a locally refused bind is reported as not durable.

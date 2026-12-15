@@ -166,8 +166,7 @@ import {
   inferStoreId,
   adoptLegacySeqFloors,
 } from './lib/store-signer.mjs';
-import { executeReleaseWorker, liveIsolatedSiblings } from './lib/release-worker.mjs';
-import { createProvisioningLedger, ownershipRowsFromPayload, withCredentialLock } from './lib/worker-provisioning.mjs';
+import { executeReleaseWorker } from './lib/release-worker.mjs';
 import { ackOutcomeOf, ackFailed } from './lib/ack-outcome.mjs';
 import { createOwnershipPersister } from './lib/ownership-persist.mjs';
 import {
@@ -667,17 +666,6 @@ const dispatchRegistry = createDispatchRegistry();
 const OWNERSHIP_STORE = path.join(AUDIT_DIR, 'dispatch-ownership.json');
 
 /**
- * Workers whose capability is installed but whose ownership row is not
- * durable yet, and the lock that makes "inspect siblings, then purge the
- * shared credentials" one step against provisioning (review 5, B1).
- */
-const PROVISIONING = createProvisioningLedger({ dir: path.join(AUDIT_DIR, 'worker-provisioning') });
-function withWorkerCredentialLock(fn) {
-  fs.mkdirSync(AUDIT_DIR, { recursive: true, mode: 0o700 });
-  return withCredentialLock(path.join(AUDIT_DIR, 'worker-creds.lock'), fn);
-}
-
-/**
  * Persist the rows this process just changed (a new binding, or an
  * owner-checked release), plus any earlier rows that failed to persist. Queue
  * and conflict rules live in lib/ownership-persist.mjs; durable rows always win
@@ -751,7 +739,12 @@ async function loadPersistedOwnership() {
       );
       return 0;
     }
-    const bindings = ownershipRowsFromPayload(res.payload) || [];
+    const raw = res.payload;
+    const bindings = Array.isArray(raw?.bindings)
+      ? raw.bindings
+      : Array.isArray(raw)
+        ? raw
+        : [];
     let n = 0;
     for (const b of bindings) {
       if (!b || typeof b !== 'object') continue;
@@ -2283,12 +2276,7 @@ async function dispatchWorker(args = {}) {
   let workerCapFile = null;
   if (WORKER_ISOLATION.enabled && WORKER_ISOLATION.hmacSecret && dispatchId && taskId) {
     try {
-      // Recorded as provisioning before anything is installed, under the lock
-      // a release holds while it decides whether to purge the shared creds.
-      const installed = await withWorkerCredentialLock(async () => {
-        PROVISIONING.begin(dispatchId);
-        return mintAndInstallWorkerCap({ dispatchId, taskId, handle });
-      });
+      const installed = await mintAndInstallWorkerCap({ dispatchId, taskId, handle });
       workerCapability = installed.capability;
       workerCapFile = installed.path;
       steps.push({ step: 'worker-capability-file', ...installed.meta });
@@ -2401,15 +2389,6 @@ async function dispatchWorker(args = {}) {
       workerCapabilityMinted: Boolean(workerCapability),
     },
   });
-  // The durable row covers the worker from here. If it is not durable, the
-  // marker stays (it lapses with this process) so no other bridge purges.
-  if (workerCapability && dispatchId && ownershipBind?.durable) {
-    try {
-      PROVISIONING.end(dispatchId);
-    } catch (e) {
-      console.error(`WARN: could not clear the provisioning marker of ${dispatchId}: ${e?.message || e}`);
-    }
-  }
 
 
     return {
@@ -2869,20 +2848,6 @@ async function releaseWorker(args = {}) {
       return next;
     },
     // Isolated workers other bridge processes may still run (durable store).
-    // Called under withCredentialLock, which provisioning also holds.
-    durableLiveIsolated: async (dispatchId) => {
-      const provisioning = PROVISIONING.live(dispatchId);
-      const unknown = { known: false, ids: provisioning.ids };
-      if (!provisioning.known) return unknown;
-      const signer = signerFor(OWNERSHIP_STORE);
-      if (!signer) return unknown;
-      const res = await readSignedJsonFile(OWNERSHIP_STORE, signer, { readOnly: true });
-      if (!res.ok) return res.reason === SIGNED_STORE_MISSING ? provisioning : unknown;
-      const rows = ownershipRowsFromPayload(res.payload);
-      if (!rows) return unknown; // a form this bridge cannot read is not "no workers"
-      return { known: true, ids: [...new Set([...provisioning.ids, ...liveIsolatedSiblings(dispatchId, rows)])] };
-    },
-    withCredentialLock: withWorkerCredentialLock,
     purgeWorkerCreds: async (opts = {}) => {
       const did = opts.dispatchId != null ? String(opts.dispatchId).trim() : '';
       const out = { ok: true, cap: null, creds: null };
@@ -2895,23 +2860,15 @@ async function releaseWorker(args = {}) {
           out.cap = { ok: false, error: String(e?.message || e) };
         }
       }
-      if (opts.creds === false) {
-        out.creds = { skipped: 'other_live_isolated_dispatch' };
-        return out;
-      }
-      try {
-        await execFile('sudo', ['-n', SEED_HELPER, 'purge']);
-        out.creds = { ok: true };
-      } catch (e) {
-        out.ok = false;
-        out.creds = { ok: false, error: String(e?.message || e) };
-      }
+      // The shared worker credentials are not removed on release (host-wide;
+      // a release cannot prove no other worker still needs them).
+      out.creds = { skipped: 'shared_credentials_kept_on_release' };
       return out;
     },
   });
   // Persist the owner-checked release itself: the merge only ever moves a
   // durable row forward to `released`, so a restart cannot restore it as
-  // running (which would also skip shared-credential cleanup later).
+  // running.
   for (const id of releasedIds) {
     const persisted = await persistReleaseTransition(id);
     if (!persisted || !result || typeof result !== 'object') continue;
@@ -3299,16 +3256,23 @@ async function resolveMailboxKey(op, clientKey, a) {
     sender = await resolveSenderTerminal();
   } catch (e) {
     if (e?.name === 'AbortError') throw e;
-    return { key: null, error: noSenderForMailbox(op, e) };
+    return { key: null, error: await noSenderForMailbox(op, e) };
   }
-  if (!sender?.handle) return { key: null, error: noSenderForMailbox(op, null) };
+  if (!sender?.handle) return { key: null, error: await noSenderForMailbox(op, null) };
   return {
     key: mailboxKey(op, clientKey, a, { sender: sender.handle, defaultTypes: DEFAULT_WAIT_TYPES }),
     sender: sender.handle,
   };
 }
 
-function noSenderForMailbox(op, e) {
+async function noSenderForMailbox(op, e) {
+  // A sender lookup also fails when Orca itself is not reachable: report that
+  // (the runtime guard's actionable error), not "retry sender discovery".
+  try {
+    await ensureRuntimeReady();
+  } catch (re) {
+    return runtimeGuardRejection(re);
+  }
   return {
     ok: false,
     error: {

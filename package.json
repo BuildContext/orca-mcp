@@ -55,7 +55,6 @@
     "lib/toolsets.mjs",
     "lib/worker-isolation.mjs",
     "lib/worker-cap-file.mjs",
-    "lib/worker-provisioning.mjs",
     "lib/worker-orch-relay.mjs",
     "lib/ack-outcome.mjs",
     "lib/ownership-persist.mjs",
