@@ -181,6 +181,7 @@ import {
 import {
   capStagePath,
   capPurgeMarkerPath,
+  capByTaskPath,
   capFilePath,
   serializeWorkerCapFile,
   SEED_HELPER,
@@ -1817,6 +1818,17 @@ async function mintAndInstallWorkerCap({ dispatchId, taskId, handle }) {
     await writeAtomic0600(staging, body);
   }
   await sudoSeedWorkerCreds();
+  // The helper writes the by-task pointer last, only for a complete install.
+  // Without it the capability is not usable: roll back so a later seed does
+  // not install it behind this dispatch's back, and report the step failed.
+  if (!fs.existsSync(capByTaskPath(taskId))) {
+    try {
+      await markWorkerCapPurge(dispatchId);
+    } catch (e) {
+      console.error(`WARN: could not roll back the incomplete capability of ${dispatchId}: ${e?.message || e}`);
+    }
+    throw new Error(`worker capability install incomplete for ${dispatchId} (no by-task pointer after seed)`);
+  }
   return {
     capability,
     path: capFilePath(dispatchId),

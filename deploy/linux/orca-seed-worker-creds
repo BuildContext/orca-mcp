@@ -107,22 +107,30 @@ PY
     return 1
   fi
 
-  local ptr="${CAPS}/by-task/${tid}"
-  local ptrtmp="${CAPS}/by-task/.${tid}.seed.$$"
-  (set -o noclobber; : > "${ptrtmp}") 2>/dev/null || { echo "seed: by-task tmp exists" >&2; return 1; }
-  if ! { printf '%s\n' "${did}" > "${ptrtmp}" && chown "${WORKER_UID}:${WORKER_GID}" "${ptrtmp}" \
-      && chmod 0600 "${ptrtmp}" && mv -f -- "${ptrtmp}" "${ptr}"; }; then
-    rm -f -- "${ptrtmp}"
-    echo "seed: could not write ${ptr}" >&2
+  # current-cap.json next, the by-task pointer last: the pointer is what
+  # the wrapper and the bridge treat as "installed", so it never exists for
+  # an incomplete install. On any failure the pieces already written are
+  # removed again and the staged file is kept for a retry.
+  local curtmp="${HOME_CAP_DIR}/.current-cap.seed.$$"
+  if ! (set -o noclobber; : > "${curtmp}") 2>/dev/null; then
+    rm -f -- "${dest}"
+    echo "seed: current-cap tmp exists" >&2
+    return 1
+  fi
+  if ! { cat -- "${dest}" > "${curtmp}" && [[ -s "${curtmp}" ]] && chown "${WORKER_UID}:${WORKER_GID}" "${curtmp}" \
+      && chmod 0600 "${curtmp}" && mv -f -- "${curtmp}" "${HOME_CAP_DIR}/current-cap.json"; }; then
+    rm -f -- "${curtmp}" "${dest}"
+    echo "seed: could not write current-cap.json; install of ${did} rolled back" >&2
     return 1
   fi
 
-  local curtmp="${HOME_CAP_DIR}/.current-cap.seed.$$"
-  (set -o noclobber; : > "${curtmp}") 2>/dev/null || { echo "seed: current-cap tmp exists" >&2; return 1; }
-  if ! { cat -- "${dest}" > "${curtmp}" && [[ -s "${curtmp}" ]] && chown "${WORKER_UID}:${WORKER_GID}" "${curtmp}" \
-      && chmod 0600 "${curtmp}" && mv -f -- "${curtmp}" "${HOME_CAP_DIR}/current-cap.json"; }; then
-    rm -f -- "${curtmp}"
-    echo "seed: could not write current-cap.json" >&2
+  local ptr="${CAPS}/by-task/${tid}"
+  local ptrtmp="${CAPS}/by-task/.${tid}.seed.$$"
+  if ! { (set -o noclobber; : > "${ptrtmp}") 2>/dev/null && printf '%s\n' "${did}" > "${ptrtmp}" \
+      && chown "${WORKER_UID}:${WORKER_GID}" "${ptrtmp}" && chmod 0600 "${ptrtmp}" && mv -f -- "${ptrtmp}" "${ptr}"; }; then
+    rm -f -- "${ptrtmp}"
+    remove_one_cap "${did}" >/dev/null || true
+    echo "seed: could not write ${ptr}; install of ${did} rolled back" >&2
     return 1
   fi
 
@@ -166,6 +174,9 @@ process_purge_markers() {
     local did
     did="$(tr -d '[:space:]' < "${marker}")"
     if safe_id "${did}"; then
+      # A pending (or earlier failed) install of this dispatch must not bring
+      # back the capability its release is removing.
+      rm -f -- "${STAGE}/${did}.json"
       remove_one_cap "${did}" || true
     fi
     rm -f -- "${marker}"
