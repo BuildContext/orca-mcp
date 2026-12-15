@@ -10,12 +10,18 @@
 #   1. process /run/orca-mcp/cap-stage/*.purge  → unlink that dispatch's cap
 #   2. install  /run/orca-mcp/cap-stage/*.json  → 994:994 0600 cap files
 #   3. copy     /home/orca/.grok/auth.json      → worker HOME (existing)
+#
+# Every seed and purge run holds one host-wide lock (flock on
+# /run/orca-mcp/seed.lock), so concurrent runs from several bridge processes
+# never interleave. Each dispatch has its own capability file; there is no
+# shared default. A released dispatch leaves a tombstone under
+# worker-caps/released/, and a staged capability for it is never installed
+# again (tombstones live in /run, like the capabilities they guard).
 set -euo pipefail
 umask 077
 
-BRIDGE_USER=orca
-WORKER_USER=orca-worker
-BRIDGE_HOME=/home/orca
+# shellcheck disable=SC2034  # the account contract, kept for readers
+BRIDGE_USER=orca WORKER_USER=orca-worker BRIDGE_HOME=/home/orca
 WORKER_HOME=/home/orca-worker
 BRIDGE_UID=997
 WORKER_UID=994
@@ -28,6 +34,24 @@ CAP_ROOT=/run/orca-mcp
 CAPS="${CAP_ROOT}/worker-caps"
 STAGE="${CAP_ROOT}/cap-stage"
 HOME_CAP_DIR="${WORKER_HOME}/.orca-worker"
+CHOWN=1
+
+# Test mode for the unit tests: honored only when NOT running as root, so the
+# installed helper (always run as root through sudo) never reads it.
+if [[ -n "${ORCA_SEED_TEST_ROOT:-}" && "$(id -u)" -ne 0 ]]; then
+  T="${ORCA_SEED_TEST_ROOT}"
+  BRIDGE_UID="$(id -u)" WORKER_UID="$(id -u)" WORKER_GID="$(id -g)" CHOWN=0
+  SRC_AUTH="${T}/bridge/.grok/auth.json"
+  WORKER_HOME="${T}/worker"
+  DEST_DIR="${WORKER_HOME}/.grok"
+  DEST_AUTH="${DEST_DIR}/auth.json"
+  CAP_ROOT="${T}/run"
+  CAPS="${CAP_ROOT}/worker-caps"
+  STAGE="${CAP_ROOT}/cap-stage"
+  HOME_CAP_DIR="${WORKER_HOME}/.orca-worker"
+fi
+RELEASED="${CAPS}/released"
+LOCK_FILE="${CAP_ROOT}/seed.lock"
 
 usage() { echo "usage: orca-seed-worker-creds seed|purge" >&2; exit 64; }
 
@@ -35,12 +59,54 @@ safe_id() {
   [[ "$1" =~ ^[A-Za-z0-9._:-]{1,128}$ ]]
 }
 
+# install -d with an owner only when running as root (test mode: caller owns all).
+mkdir_owned() { # mode owner group dir
+  if [[ "${CHOWN}" -eq 1 ]]; then
+    install -d -m "$1" -o "$2" -g "$3" "$4"
+  else
+    install -d -m "$1" "$4"
+  fi
+}
+
+own() { # uid gid file
+  [[ "${CHOWN}" -eq 1 ]] || return 0
+  chown "$1:$2" "$3"
+}
+
 ensure_dirs() {
-  install -d -m 0755 -o root -g root "${CAP_ROOT}"
-  install -d -m 0711 -o root -g root "${CAPS}"
-  install -d -m 0711 -o root -g root "${CAPS}/by-task"
-  install -d -m 0700 -o "${BRIDGE_UID}" -g "${BRIDGE_UID}" "${STAGE}"
-  install -d -m 0700 -o "${WORKER_UID}" -g "${WORKER_GID}" "${HOME_CAP_DIR}"
+  mkdir_owned 0755 0 0 "${CAP_ROOT}"
+  mkdir_owned 0711 0 0 "${CAPS}"
+  mkdir_owned 0711 0 0 "${CAPS}/by-task"
+  mkdir_owned 0700 0 0 "${RELEASED}"
+  mkdir_owned 0700 "${BRIDGE_UID}" "${BRIDGE_UID}" "${STAGE}"
+}
+
+# One host-wide lock for the whole run (released when the process exits).
+take_lock() {
+  mkdir_owned 0755 0 0 "${CAP_ROOT}"
+  exec 9>>"${LOCK_FILE}"
+  flock -w "${ORCA_SEED_LOCK_WAIT_SEC:-60}" 9 || { echo "seed: another seed/purge run holds ${LOCK_FILE}" >&2; exit 75; }
+}
+
+UNCONFIRMED_RELEASES=" "
+is_released() { [[ -e "${RELEASED}/$1" || "${UNCONFIRMED_RELEASES}" == *" $1 "* ]]; }
+
+# Copy src into a new temp file in dest's directory, then rename over dest.
+# Any failed step removes the temp and fails: dest is never replaced by an
+# empty or partial file.
+install_file() { # src dest
+  local src="$1" dest="$2" tmp
+  tmp="$(dirname "${dest}")/.$(basename "${dest}").seed.$$"
+  rm -f -- "${tmp}"
+  if ! { (set -o noclobber; : > "${tmp}") 2>/dev/null &&
+         cat -- "${src}" > "${tmp}" &&
+         [[ -s "${tmp}" ]] &&
+         own "${WORKER_UID}" "${WORKER_GID}" "${tmp}" &&
+         chmod 0600 "${tmp}" &&
+         mv -f -- "${tmp}" "${dest}"; }; then
+    rm -f -- "${tmp}"
+    return 1
+  fi
 }
 
 assert_stage_file() {
@@ -77,30 +143,26 @@ PY
   local did tid
   did="$(printf '%s\n' "${parsed}" | sed -n '1p')"
   tid="$(printf '%s\n' "${parsed}" | sed -n '2p')"
-  safe_id "${did}" && safe_id "${tid}" || { echo "seed: unsafe id in ${src}" >&2; return 1; }
+  if ! safe_id "${did}" || ! safe_id "${tid}"; then echo "seed: unsafe id in ${src}" >&2; return 1; fi
+
+  # Released: never installed again with its old capability.
+  if is_released "${did}"; then
+    if [[ "${UNCONFIRMED_RELEASES}" == *" ${did} "* ]]; then
+      echo "seed: dispatch ${did} has a pending release; staged capability not installed" >&2
+      return 1
+    fi
+    echo "seed: dispatch ${did} was released; staged capability dropped" >&2
+    return 2
+  fi
 
   local dest="${CAPS}/${did}.json"
-  local tmp="${CAPS}/.${did}.seed.$$"
-  (set -o noclobber; : > "${tmp}") 2>/dev/null || { echo "seed: cap tmp exists" >&2; return 1; }
-  cat -- "${src}" > "${tmp}"
-  chown "${WORKER_UID}:${WORKER_GID}" "${tmp}"
-  chmod 0600 "${tmp}"
-  mv -f -- "${tmp}" "${dest}"
+  install_file "${src}" "${dest}" || { echo "seed: cannot install ${dest}" >&2; return 1; }
 
-  local ptr="${CAPS}/by-task/${tid}"
-  local ptrtmp="${CAPS}/by-task/.${tid}.seed.$$"
-  (set -o noclobber; : > "${ptrtmp}") 2>/dev/null || { echo "seed: by-task tmp exists" >&2; return 1; }
-  printf '%s\n' "${did}" > "${ptrtmp}"
-  chown "${WORKER_UID}:${WORKER_GID}" "${ptrtmp}"
-  chmod 0600 "${ptrtmp}"
-  mv -f -- "${ptrtmp}" "${ptr}"
-
-  local curtmp="${HOME_CAP_DIR}/.current-cap.seed.$$"
-  (set -o noclobber; : > "${curtmp}") 2>/dev/null || { echo "seed: current-cap tmp exists" >&2; return 1; }
-  cat -- "${dest}" > "${curtmp}"
-  chown "${WORKER_UID}:${WORKER_GID}" "${curtmp}"
-  chmod 0600 "${curtmp}"
-  mv -f -- "${curtmp}" "${HOME_CAP_DIR}/current-cap.json"
+  local ptrsrc
+  ptrsrc="$(mktemp "${CAPS}/by-task/.ptr.XXXXXX")" || return 1
+  printf '%s\n' "${did}" > "${ptrsrc}"
+  install_file "${ptrsrc}" "${CAPS}/by-task/${tid}" || { rm -f -- "${ptrsrc}"; echo "seed: cannot write by-task pointer" >&2; return 1; }
+  rm -f -- "${ptrsrc}"
 
   echo "seed: cap ${dest}"
 }
@@ -108,6 +170,13 @@ PY
 remove_one_cap() {
   local did="$1"
   safe_id "${did}" || return 1
+  # Tombstone first: from here on no run installs this dispatch again. If it
+  # cannot be written, nothing is removed and the release is not confirmed.
+  if ! { : > "${RELEASED}/${did}"; } 2>/dev/null || [[ ! -e "${RELEASED}/${did}" ]]; then
+    echo "seed: cannot record the release of ${did}; release marker kept" >&2
+    return 1
+  fi
+  rm -f -- "${STAGE}/${did}.json"
   rm -f -- "${CAPS}/${did}.json"
   local ptr
   shopt -s nullglob
@@ -117,19 +186,6 @@ remove_one_cap() {
       rm -f -- "${ptr}"
     fi
   done
-  if [[ -f "${HOME_CAP_DIR}/current-cap.json" ]]; then
-    if python3 - "${HOME_CAP_DIR}/current-cap.json" "${did}" <<'PY'
-import json, sys
-try:
-    obj = json.load(open(sys.argv[1], encoding="utf-8"))
-except Exception:
-    raise SystemExit(0)
-raise SystemExit(0 if obj.get("dispatchId") == sys.argv[2] else 1)
-PY
-    then
-      rm -f -- "${HOME_CAP_DIR}/current-cap.json"
-    fi
-  fi
   echo "seed: purged cap ${did}"
 }
 
@@ -141,8 +197,10 @@ process_purge_markers() {
     [[ -f "${marker}" && ! -L "${marker}" ]] || continue
     local did
     did="$(tr -d '[:space:]' < "${marker}")"
-    if safe_id "${did}"; then
-      remove_one_cap "${did}" || true
+    if safe_id "${did}" && ! remove_one_cap "${did}"; then
+      # Kept for the next run; this run installs nothing for it and fails.
+      UNCONFIRMED_RELEASES+=" ${did} "
+      continue
     fi
     rm -f -- "${marker}"
   done
@@ -154,14 +212,20 @@ install_staged_caps() {
   local src
   for src in "${STAGE}"/*.json; do
     [[ -e "${src}" ]] || continue
-    install_one_cap "${src}" || continue
-    rm -f -- "${src}"
+    local rc=0
+    install_one_cap "${src}" || rc=$?
+    # Installed, or for a released dispatch: the staged file is done. A
+    # rejected file stays and never affects the other dispatches.
+    if [[ "${rc}" -eq 0 || "${rc}" -eq 2 ]]; then
+      rm -f -- "${src}"
+    fi
   done
+  return 0
 }
 
 assert_source() {
   [[ -f "${SRC_AUTH}" && ! -L "${SRC_AUTH}" ]] || { echo "seed: source missing or not regular: ${SRC_AUTH}" >&2; exit 66; }
-  [[ "$(stat -c '%u' "${SRC_AUTH}")" == "${BRIDGE_USER:+997}" ]] || { echo "seed: source uid is not 997" >&2; exit 66; }
+  [[ "$(stat -c '%u' "${SRC_AUTH}")" == "${BRIDGE_UID}" ]] || { echo "seed: source uid is not ${BRIDGE_UID}" >&2; exit 66; }
   [[ "$(stat -c '%a' "${SRC_AUTH}")" == "600" ]] || { echo "seed: source mode is not 0600" >&2; exit 66; }
   [[ "$(stat -c '%s' "${SRC_AUTH}")" -gt 0 ]] || { echo "seed: source empty" >&2; exit 66; }
 }
@@ -172,43 +236,57 @@ seed_auth() {
     echo "seed: destination directory is symlink" >&2
     exit 70
   fi
-  install -d -m 0700 -o "${WORKER_UID}" -g "${WORKER_GID}" "${DEST_DIR}"
+  mkdir_owned 0700 "${WORKER_UID}" "${WORKER_GID}" "${DEST_DIR}"
   [[ ! -L "${DEST_DIR}" ]] || { echo "seed: destination directory is symlink" >&2; exit 70; }
-  local tmp
-  tmp="${DEST_DIR}/.auth.json.seed.$$"
-  (set -o noclobber; : > "${tmp}") 2>/dev/null || { echo "seed: temporary destination exists" >&2; exit 70; }
-  trap 'rm -f -- "${tmp}"' EXIT
-  cat -- "${SRC_AUTH}" > "${tmp}"
-  chown "${WORKER_UID}:${WORKER_GID}" "${tmp}"
-  chmod 0600 "${tmp}"
-  mv -f -- "${tmp}" "${DEST_AUTH}"
-  trap - EXIT
+  install_file "${SRC_AUTH}" "${DEST_AUTH}" || { echo "seed: cannot write ${DEST_AUTH}" >&2; exit 70; }
   echo "seed: wrote ${DEST_AUTH}"
 }
 
+# The shared default capability of earlier releases: one file every worker
+# fell back to, replaced by each dispatch. Removed; each worker uses its own.
+drop_legacy_default() {
+  rm -f -- "${HOME_CAP_DIR}/current-cap.json"
+}
+
 seed() {
+  take_lock
   process_purge_markers
   install_staged_caps
+  drop_legacy_default
   seed_auth
+  if [[ "${UNCONFIRMED_RELEASES}" != " " ]]; then
+    echo "seed: release not confirmed for:${UNCONFIRMED_RELEASES}" >&2
+    exit 74
+  fi
 }
 
 purge_all_caps() {
   ensure_dirs
-  find "${CAPS}" -mindepth 1 -maxdepth 2 \( -type f -o -type l \) -delete 2>/dev/null || true
-  rm -f -- "${HOME_CAP_DIR}/current-cap.json"
-  find "${STAGE}" -mindepth 1 -maxdepth 1 \( -type f -o -type l \) -delete 2>/dev/null || true
+  # Capabilities and pointers go; released tombstones stay (they keep a
+  # still-staged capability of a released dispatch from coming back).
+  find "${CAPS}" -mindepth 1 -maxdepth 2 -path "${RELEASED}" -prune -o \( -type f -o -type l \) -print0 2>/dev/null |
+    xargs -0 rm -f -- 2>/dev/null || true
+  drop_legacy_default
+  # Staged capabilities only: a release marker that arrived after the marker
+  # pass above stays for the seed run waiting on the lock.
+  find "${STAGE}" -mindepth 1 -maxdepth 1 -name '*.json' \( -type f -o -type l \) -delete 2>/dev/null || true
   echo "purge: worker-caps"
 }
 
 purge() {
+  take_lock
   [[ ! -L "${DEST_DIR}" ]] || { echo "purge: destination directory is symlink" >&2; exit 70; }
   process_purge_markers
   purge_all_caps
   rm -f -- "${DEST_AUTH}"
   echo "purge: ${DEST_AUTH}"
+  if [[ "${UNCONFIRMED_RELEASES}" != " " ]]; then
+    echo "purge: release not confirmed for:${UNCONFIRMED_RELEASES}" >&2
+    exit 74
+  fi
 }
 
-[[ "$(id -u)" -eq 0 ]] || { echo "seed: must run as root" >&2; exit 77; }
+[[ "$(id -u)" -eq 0 || ( -n "${ORCA_SEED_TEST_ROOT:-}" ) ]] || { echo "seed: must run as root" >&2; exit 77; }
 [[ $# -eq 1 ]] || usage
 case "$1" in
   seed) seed ;;

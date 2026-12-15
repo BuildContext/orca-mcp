@@ -113,6 +113,16 @@ export ORCA_WORKER_UID_ISOLATION=1
 export ORCA_WORKER_USER="${WORKER_USER}"
 if [[ -n "${TASK_ID}" ]]; then
   export ORCA_WORKER_TASK_ID="${TASK_ID}"
+  # Point this worker at its own capability file (there is no shared default).
+  # Running as root this wrapper can read the 0600 pointer; otherwise the
+  # worker resolves it from ORCA_WORKER_TASK_ID itself.
+  ptr="/run/orca-mcp/worker-caps/by-task/${TASK_ID}"
+  if [[ -r "${ptr}" ]]; then
+    did="$(tr -d '[:space:]' < "${ptr}")"
+    if [[ "${did}" =~ ^[A-Za-z0-9._:-]{1,128}$ ]]; then
+      export ORCA_WORKER_CAP_FILE="/run/orca-mcp/worker-caps/${did}.json"
+    fi
+  fi
 fi
 
 AGENT_EXTRA=()
