@@ -17,10 +17,8 @@
  */
 
 import os from 'node:os';
-import {
-  resolveStoreSigner,
-  DEFAULT_STORE_SIGNER_SOCKET,
-} from '../lib/store-signer.mjs';
+import { DEFAULT_STORE_SIGNER_SOCKET } from '../lib/store-signer.mjs';
+import { resolveBridgeStoreSigner } from '../lib/keychain-signer.mjs';
 import {
   migrateUnsignedStores,
   resolveMigrateStorePaths,
@@ -116,14 +114,22 @@ async function main() {
     || (process.env.ORCA_BRIDGE_AUDIT_DIR || '').trim()
     || undefined;
 
-  const signer = resolveStoreSigner(process.env);
+  // Same resolution and precedence as the running bridge (socket → keychain →
+  // local key), so a migrated store verifies under the runtime signer.
+  const resolution = resolveBridgeStoreSigner(process.env);
+  const signer = resolution.signer;
   if (!signer) {
+    if (resolution.error) {
+      console.error(`migrate-store-signatures: refusing to run — ${resolution.error}`);
+      process.exit(1);
+    }
     const sockHint = process.env.ORCA_BRIDGE_STORE_SIGNER_SOCKET
       || DEFAULT_STORE_SIGNER_SOCKET;
     console.error(
       'migrate-store-signatures: refusing to run — no store signer configured.\n' +
         `  Set ORCA_BRIDGE_STORE_SIGNER_SOCKET (e.g. ${sockHint}) and ensure the\n` +
-        '  orca-bridge-store-signer unit is running, or ORCA_BRIDGE_STORE_SIGNER_KEY\n' +
+        '  orca-bridge-store-signer unit is running, ORCA_BRIDGE_STORE_SIGNER=keychain\n' +
+        '  on macOS, or ORCA_BRIDGE_STORE_SIGNER_KEY\n' +
         '  for isolated-HOME tests only. Never silently no-op.',
     );
     process.exit(1);

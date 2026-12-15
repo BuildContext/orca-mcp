@@ -36,9 +36,10 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import net from 'node:net';
 import { execFile as execFileCb, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, createHash } from 'node:crypto';
 import { URL, fileURLToPath } from 'node:url';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createInterface } from 'node:readline';
@@ -75,6 +76,38 @@ import {
 } from './lib/cli-policy.mjs';
 import { createToolsetGate } from './lib/toolsets.mjs';
 import {
+  createRedeliveryStash,
+  mailboxKey,
+  hasMailboxDelivery,
+  createInflightConsumers,
+  raceAbort,
+  waitSettledWithin,
+} from './lib/redelivery.mjs';
+import { withFileLock } from './lib/file-lock.mjs';
+import { resolveOrcaBinary, buildChildPath } from './lib/host-paths.mjs';
+import { resolveAwaitWindow, resolveMaxOutputChars } from './lib/limits.mjs';
+import {
+  resolveBridgeStoreSigner,
+  initKeychainKey,
+  keychainCoords,
+  keychainSeqPath,
+  loadSeqFileStrict,
+  SeqStateError,
+} from './lib/keychain-signer.mjs';
+import { runDoctor, formatDoctorSummary } from './lib/doctor.mjs';
+import { findEnvelopeBody, classifyStatusRun } from './lib/envelope.mjs';
+import {
+  classifyStdioMessage,
+  requestKey,
+  progressTokenFor,
+  progressNotification,
+  resolveStdioProgressMs,
+  resolveStdioConcurrency,
+  createConcurrencyLimiter,
+  StdioBusyError,
+  responseDelivered,
+} from './lib/stdio-session.mjs';
+import {
   buildCoordinatorGuide,
   buildToolDescription,
   buildActionPropertyDescription,
@@ -102,6 +135,7 @@ import {
   STRUCTURED_OUTPUT_ACTIONS,
   createAuditLog,
   createDispatchRegistry,
+  rowsForAwaitRun,
   listMcpResources,
   readMcpResource,
   resolveOrcaAction,
@@ -121,14 +155,20 @@ import {
   resolveRepoOwnership,
   listOwnedTerminalHandles,
   applyOwnershipListRedaction,
+  mergeOwnershipBindings,
 } from './lib/state-ownership.mjs';
 import {
-  resolveStoreSigner,
   readSignedJsonFile,
-  writeSignedJsonFile,
+  updateSignedJsonFile,
   SIGNED_STORE_MISSING,
+  createMemorySeqStore,
+  storeIdFor,
+  inferStoreId,
+  adoptLegacySeqFloors,
 } from './lib/store-signer.mjs';
 import { executeReleaseWorker } from './lib/release-worker.mjs';
+import { ackOutcomeOf, ackFailed } from './lib/ack-outcome.mjs';
+import { createOwnershipPersister } from './lib/ownership-persist.mjs';
 import {
   resolveWorkerIsolationConfig,
   planIsolatedAgentPlacement,
@@ -156,10 +196,20 @@ import { summarizeMessages, nextStepForAwait, REJECTED_WORKER_DONE } from './lib
 import {
   planAwaitBindAndAck,
   decideStaleAckAction,
-  withAbortableLock,
   bindHttpRequestAbort,
+  createSettlingGate,
 } from './lib/await-lifecycle.mjs';
 import { hardenIsolatedWorktree, inferExpectedGitdir } from './lib/worktree-acl.mjs';
+import { toolCallPayload, isFailedToolResult } from './lib/tool-result.mjs';
+import {
+  AGENT_SURFACE_ARGS,
+  worktreeCreateAgentHandle,
+  worktreeCreateLaunchKind,
+  worktreeCreateLocation,
+  isUnknownFlagRejection,
+  coordinatorWorktreeSelector,
+  hintNeedsRepoList,
+} from './lib/orca-placement.mjs';
 
 const execFile = promisify(execFileCb);
 
@@ -176,7 +226,7 @@ const MIN_BRIDGE_VERSION = '0.2.0';
 const PROTOCOL_TARGET = '2025-11-25';
 const PROTOCOL_FALLBACK = PROTOCOL_TARGET;
 const KNOWN_PROTOCOLS = new Set(['2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25']);
-const MAX_OUTPUT_CHARS = 30_000;      // tail of stdout/stderr returned in tool results
+const MAX_OUTPUT_CHARS = resolveMaxOutputChars(process.env); // tail of stdout/stderr in tool results (≤30k)
 const MAX_BUFFER = 16 * 1024 * 1024;  // execFile maxBuffer
 const DEFAULT_TIMEOUT_MS = 120_000;
 const MAX_TIMEOUT_MS = 570_000;       // under typical tunnel/platform minute caps
@@ -188,6 +238,21 @@ const DEFAULT_REPO = (process.env.ORCA_BRIDGE_DEFAULT_REPO || '').trim();
 const DEFAULT_AGENT = (process.env.ORCA_BRIDGE_DEFAULT_AGENT || 'omp').trim() || 'omp';
 // ORCA_BRIDGE_DEBUG=0 mutes the verbose access log (on by default).
 const DEBUG_REQ = process.env.ORCA_BRIDGE_DEBUG !== '0';
+// macOS GUI hosts (Claude Desktop) launch with launchd's minimal PATH: resolve
+// an absolute orca path once at boot and give orca children a sane PATH.
+// Linux/Windows behaviour is unchanged. See lib/host-paths.mjs.
+const ORCA_BINARY = resolveOrcaBinary();
+// stdio: emit notifications/progress every N ms for tools/call that carry a
+// progressToken (keeps desktop/cloud hosts from timing out long calls). 0 = off.
+const STDIO_PROGRESS_MS = resolveStdioProgressMs(process.env);
+// await/check long-poll window, optionally capped by ORCA_BRIDGE_AWAIT_MAX_MS.
+const AWAIT_WINDOW = resolveAwaitWindow(process.env, {
+  builtinDefaultMs: CHECK_WAIT_DEFAULT_MS,
+  builtinMaxMs: CHECK_WAIT_MAX_MS,
+});
+const ORCA_CHILD_ENV = process.platform === 'darwin'
+  ? { ...process.env, PATH: buildChildPath({ orcaCommand: ORCA_BINARY.command }) }
+  : undefined; // undefined = inherit process.env (previous behaviour)
 // Headless bridge has no ORCA_TERMINAL_HANDLE. Orca ≤1.4.173 requires an explicit
 // sender terminal (--from / check --terminal) for orchestration mutations.
 // Prefer a per-client durable coordinator tab (pin-by-handle); optional env pin.
@@ -363,6 +428,22 @@ function rememberCoordinatorHandle(handle) {
   if (handle) coordinatorHandles.add(String(handle));
 }
 
+/** run-use calls still landing in Orca, per client (review 5, B4). */
+const bindingGate = createSettlingGate();
+
+/**
+ * run-use for this client, tracked until it settles: a cancel releases the
+ * client lock, but the next call waits for this binding before its own.
+ */
+function trackedRunUse(runId, senderHandle) {
+  return bindingGate.track(currentClientKey(), (async () => {
+    const res = await runJson(['orchestration', 'run-use', '--id', runId, '--json'], { timeoutMs: 30_000 });
+    const ok = envOk(res) || res.envelope?.error?.code === 'already_bound';
+    if (ok) markRunBound(runId, senderHandle);
+    return { res, ok };
+  })());
+}
+
 function markRunBound(runId, senderHandle) {
   const reg = ownershipFor(currentClientKey());
   reg.boundRunId = runId ? String(runId) : null;
@@ -386,16 +467,101 @@ const SENDER_PIN_STORE = path.join(os.homedir(), '.orca-bridge-sender-pins.json'
 // Override dir with ORCA_BRIDGE_AUDIT_DIR; default ~/.orca-bridge/audit.ndjson
 const AUDIT_DIR = (process.env.ORCA_BRIDGE_AUDIT_DIR || '').trim()
   || path.join(os.homedir(), '.orca-bridge');
+// Allow `orca-mcp --version` / `-V` without requiring auth (install smoke checks).
+if (process.argv.includes('--version') || process.argv.includes('-V')) {
+  process.stdout.write(`${VERSION}\n`);
+  process.exit(0);
+}
+
+// `--init-keychain [--force]`: create the macOS Keychain HMAC key used by
+// ORCA_BRIDGE_STORE_SIGNER=keychain. Never prints the key. No token needed.
+if (process.argv.includes('--init-keychain')) {
+  if (process.platform !== 'darwin') {
+    console.error('--init-keychain is macOS-only');
+    process.exit(1);
+  }
+  const res = initKeychainKey({ ...keychainCoords(), force: process.argv.includes('--force') });
+  console.error(res.ok
+    ? `keychain item "${res.service}" (account ${res.account}) ${res.created ? 'created' : 'already present'}`
+    : `keychain init failed: ${res.error}`);
+  process.exit(res.ok ? 0 : 1);
+}
+
+// `--doctor`: preflight with the same env the desktop host uses. JSON on stdout,
+// summary on stderr, exit 0 only when required checks pass. Runs before the
+// token gate (a missing token is reported instead of a bare FATAL) and before
+// the runtime signer is built and the stores are hydrated, so it never
+// changes persisted state. --version and --init-keychain likewise.
+if (process.argv.includes('--doctor')) {
+  const doctorSigner = resolveBridgeStoreSigner(process.env, { keychain: { seq: createMemorySeqStore() } });
+  const report = await runDoctor({
+    nodeVersion: process.version,
+    platform: process.platform,
+    tokenLength: (process.env.ORCA_BRIDGE_TOKEN || '').length,
+    orca: ORCA_BINARY,
+    // Same launch options (cwd, env, buffer) and envelope rule as the live bridge.
+    runStatus: () => runOrca(['status', '--json'], { timeoutMs: 15_000, signal: null }),
+    classify: classifyStatusRun,
+    childEnv: ORCA_CHILD_ENV,
+    pathEnv: process.env.PATH,
+    // A memory seq store: the probe must not leave a doctor entry in the seq file.
+    signerResolution: doctorSigner,
+    seqState: doctorSigner.mode === 'keychain'
+      ? () => {
+        try {
+          loadSeqFileStrict(keychainSeqPath(process.env));
+          return { ok: true };
+        } catch (e) {
+          return { ok: false, error: e instanceof SeqStateError ? e.message : 'seq file check failed' };
+        }
+      }
+      : undefined,
+    socketReachable: doctorSigner.mode === 'socket'
+      // The daemon's own ping: proves the listener speaks the signer
+      // protocol, and neither signs nor persists anything.
+      ? () => new Promise((resolve) => {
+        const sock = net.createConnection(process.env.ORCA_BRIDGE_STORE_SIGNER_SOCKET.trim());
+        let buf = '';
+        let settled = false;
+        const done = (r) => { if (settled) return; settled = true; sock.destroy(); resolve(r); };
+        sock.setEncoding('utf8');
+        sock.setTimeout(3_000, () => done({ ok: false, code: 'timeout' }));
+        sock.once('connect', () => sock.write(JSON.stringify({ op: 'ping', id: 1 }) + '\n'));
+        sock.on('data', (chunk) => {
+          buf += chunk;
+          if (buf.length > 4096) return done({ ok: false, code: 'not_signer' });
+          const nl = buf.indexOf('\n');
+          if (nl < 0) return undefined;
+          let msg = null;
+          try { msg = JSON.parse(buf.slice(0, nl)); } catch { /* not ours */ }
+          return done(msg && msg.ok === true && msg.pong === true ? { ok: true } : { ok: false, code: 'not_signer' });
+        });
+        sock.once('end', () => done({ ok: false, code: 'not_signer' }));
+        sock.once('error', (e) => done({ ok: false, code: e?.code || 'error' }));
+      })
+      : undefined,
+    toolsets: TOOLSET_GATE.enabledList,
+  });
+  process.stdout.write(JSON.stringify(report, null, 2) + '\n');
+  console.error(formatDoctorSummary(report));
+  process.exit(report.ok ? 0 : 1);
+}
+
 /**
  * Separate-uid store signer (NAS-249 / NAS-253).
  * Socket path in production; ORCA_BRIDGE_STORE_SIGNER_KEY only for tests/isolated HOME.
  * Not keyed on runtimeId — bindings survive bridge and runtime restarts.
  */
-const storeSigner = resolveStoreSigner();
+const STORE_SIGNER_RESOLUTION = resolveBridgeStoreSigner();
+const storeSigner = STORE_SIGNER_RESOLUTION.signer;
 if (!storeSigner) {
   console.error(
-    'WARN: no store signer configured (set ORCA_BRIDGE_STORE_SIGNER_SOCKET or ' +
-      'ORCA_BRIDGE_STORE_SIGNER_KEY); pin/ownership store writes will fail closed',
+    STORE_SIGNER_RESOLUTION.error
+      ? `WARN: store signer unavailable: ${STORE_SIGNER_RESOLUTION.error}; ` +
+        'pin/ownership store writes will fail closed'
+      : 'WARN: no store signer configured (set ORCA_BRIDGE_STORE_SIGNER_SOCKET, ' +
+        'ORCA_BRIDGE_STORE_SIGNER=keychain on macOS, or ORCA_BRIDGE_STORE_SIGNER_KEY); ' +
+        'pin/ownership store writes will fail closed',
   );
 }
 
@@ -405,13 +571,14 @@ if (!storeSigner) {
  */
 async function loadPersistedPins() {
   try {
-    if (!storeSigner) {
+    const signer = signerFor(SENDER_PIN_STORE);
+    if (!signer) {
       if (fs.existsSync(SENDER_PIN_STORE)) {
         console.error('WARN: sender pins rejected: store signer unavailable');
       }
       return 0;
     }
-    const res = await readSignedJsonFile(SENDER_PIN_STORE, storeSigner);
+    const res = await readSignedJsonFile(SENDER_PIN_STORE, signer);
     if (!res.ok) {
       if (res.reason === SIGNED_STORE_MISSING) return 0;
       console.error(
@@ -447,36 +614,33 @@ async function loadPersistedPins() {
 
 async function persistSenderPin(clientKey, { handle, title, source } = {}) {
   if (!clientKey || !handle) return;
-  if (!storeSigner) {
+  const signer = signerFor(SENDER_PIN_STORE);
+  if (!signer) {
     console.error('WARN: cannot persist sender pin: store signer unavailable');
     return;
   }
-  // Read-merge current signed store; reject unsigned so a forged base cannot be extended.
-  let all = {};
-  try {
-    const existing = await readSignedJsonFile(SENDER_PIN_STORE, storeSigner);
-    if (existing.ok && existing.payload && typeof existing.payload === 'object' && !Array.isArray(existing.payload)) {
-      all = { ...existing.payload };
-    } else if (existing.reason && existing.reason !== SIGNED_STORE_MISSING) {
-      console.error(
-        `WARN: sender pin store unreadable for merge (${existing.reason}); writing sole pin for ${clientKey}`,
-      );
-      all = {};
-    }
-  } catch {
-    all = {};
-  }
-  all[clientKey] = {
+  // Read-merge-write under the store lock (other bridge processes share it);
+  // reject unsigned so a forged base cannot be extended.
+  const pin = {
     handle: String(handle),
     title: title || null,
     source: source || null,
     at: new Date().toISOString(),
   };
   try {
-    const res = await writeSignedJsonFile(SENDER_PIN_STORE, all, storeSigner);
+    const res = await updateSignedJsonFile(SENDER_PIN_STORE, signer, (existing) => {
+      // Called only for a verified or absent store: an unreadable one is
+      // left untouched by updateSignedJsonFile instead of being replaced.
+      const all = existing.ok && existing.payload && typeof existing.payload === 'object' && !Array.isArray(existing.payload)
+        ? { ...existing.payload }
+        : {};
+      all[clientKey] = pin;
+      return all;
+    });
     if (!res.ok) {
       console.error(
-        `WARN: cannot persist sender pin (${res.reason}${res.error ? `: ${res.error}` : ''})`,
+        `WARN: cannot persist sender pin (${res.reason}${res.error ? `: ${res.error}` : ''})` +
+          (res.untouched ? '; store left untouched' : ''),
       );
       return;
     }
@@ -501,35 +665,54 @@ const dispatchRegistry = createDispatchRegistry();
  */
 const OWNERSHIP_STORE = path.join(AUDIT_DIR, 'dispatch-ownership.json');
 
-async function persistOwnershipBindings() {
-  if (!storeSigner) {
-    console.error('WARN: cannot persist dispatch ownership: store signer unavailable');
-    return;
-  }
-  try {
+/**
+ * Persist the rows this process just changed (a new binding, or an
+ * owner-checked release), plus any earlier rows that failed to persist. Queue
+ * and conflict rules live in lib/ownership-persist.mjs; durable rows always win
+ * (see mergeOwnershipBindings), and after a conflict the live registry adopts
+ * the durable row.
+ */
+const ownershipPersister = createOwnershipPersister({
+  signerAvailable: () => Boolean(signerFor(OWNERSHIP_STORE)),
+  merge: mergeOwnershipBindings,
+  reconcile: (id, row) => reconcileOwnershipConflict(id, row),
+  update: async (mutate) => {
     if (!fs.existsSync(AUDIT_DIR)) {
       fs.mkdirSync(AUDIT_DIR, { recursive: true, mode: 0o700 });
     }
-    const payload = {
-      version: 1,
-      updatedAt: new Date().toISOString(),
-      bindings: dispatchRegistry.listOwnershipBindings(),
-    };
-    const res = await writeSignedJsonFile(OWNERSHIP_STORE, payload, storeSigner);
-    if (!res.ok) {
-      console.error(
-        `WARN: cannot persist dispatch ownership (${res.reason}${res.error ? `: ${res.error}` : ''})`,
-      );
-      return;
+    return updateSignedJsonFile(OWNERSHIP_STORE, signerFor(OWNERSHIP_STORE), mutate);
+  },
+});
+
+/** @returns {Promise<{ ok: boolean, reason?: string, error?: string, conflicts: string[], durable: string[] }>} */
+function persistOwnershipBindings(changedRows) {
+  return ownershipPersister.persist(changedRows);
+}
+
+/** Live registry and ownership sets follow the durable row after a conflict. */
+function reconcileOwnershipConflict(dispatchId, durableRow) {
+  const id = String(dispatchId);
+  const local = dispatchRegistry.get(id);
+  if (local?.clientKey) {
+    const reg = ownershipFor(local.clientKey);
+    reg.dispatches.delete(id);
+    const stillUses = (field, value) => value && dispatchRegistry.list().some(
+      (r) => r.dispatchId !== id && r.clientKey === local.clientKey && String(r[field] || '') === String(value),
+    );
+    if (local.terminalHandle && !stillUses('terminalHandle', local.terminalHandle)) {
+      reg.workerHandles.delete(String(local.terminalHandle));
     }
-    if (res.write && res.write.chownError) {
-      console.error(
-        `WARN: ownership store owner not restored (${res.write.chownError}); ` +
-          `chown it back to the service user or release-after-restart will fail closed`,
-      );
-    }
-  } catch (e) {
-    console.error('WARN: cannot persist dispatch ownership:', e.message);
+    if (local.taskId && reg.tasks && !stillUses('taskId', local.taskId)) reg.tasks.delete(String(local.taskId));
+  }
+  if (durableRow?.clientKey) {
+    dispatchRegistry.adoptDurableOwner(id, durableRow);
+    registerOwnedDispatch({
+      runId: durableRow.runId || null,
+      dispatchId: id,
+      terminalHandle: durableRow.terminalHandle || null,
+      taskId: durableRow.taskId || null,
+      clientKey: durableRow.clientKey,
+    });
   }
 }
 
@@ -540,13 +723,14 @@ async function persistOwnershipBindings() {
  */
 async function loadPersistedOwnership() {
   try {
-    if (!storeSigner) {
+    const signer = signerFor(OWNERSHIP_STORE);
+    if (!signer) {
       if (fs.existsSync(OWNERSHIP_STORE)) {
         console.error('WARN: dispatch ownership rejected: store signer unavailable');
       }
       return 0;
     }
-    const res = await readSignedJsonFile(OWNERSHIP_STORE, storeSigner);
+    const res = await readSignedJsonFile(OWNERSHIP_STORE, signer);
     if (!res.ok) {
       if (res.reason === SIGNED_STORE_MISSING) return 0;
       console.error(
@@ -641,7 +825,8 @@ async function bindOwnedDispatch({
     ...extra,
   });
   if (!bound.ok) {
-    return bound;
+    // Refused locally: nothing reached the durable store either.
+    return { ...bound, durable: false, conflict: false };
   }
   registerOwnedDispatch({
     runId,
@@ -650,8 +835,41 @@ async function bindOwnedDispatch({
     taskId,
     clientKey: ck,
   });
-  await persistOwnershipBindings();
-  return bound;
+  const row = dispatchRegistry.listOwnershipBindings().find((b) => b.dispatchId === id);
+  const persisted = row ? await persistOwnershipBindings([row]) : { ok: false, conflicts: [], durable: [] };
+  const conflict = persisted.conflicts.includes(id);
+  return {
+    ...bound,
+    durable: persisted.ok === true && persisted.durable.includes(id),
+    conflict,
+  };
+}
+
+/** Persist an owner-checked release so a restart never restores it as running. */
+async function persistReleaseTransition(dispatchId) {
+  const id = dispatchId != null ? String(dispatchId).trim() : '';
+  if (!id) return null;
+  const row = dispatchRegistry.listOwnershipBindings().find((b) => b.dispatchId === id);
+  if (!row || row.status !== 'released') return null;
+  return persistOwnershipBindings([{ ...row, releasedAt: row.releasedAt || new Date().toISOString() }]);
+}
+
+/**
+ * Keychain counters became per-directory in this release. On the first start
+ * after upgrading a checkout that already used the Keychain signer, carry the
+ * old unscoped floor over to the bridge's own live stores (only these two
+ * paths, never a --home backup) so an older correctly signed copy cannot be
+ * accepted as fresh. A store whose floor could not be carried over is blocked
+ * for this process: not loaded, not written (fail closed).
+ */
+const legacyFloorBlocked = adoptLegacySeqFloors(storeSigner, [SENDER_PIN_STORE, OWNERSHIP_STORE], {
+  log,
+  warn: (m) => console.error(m),
+});
+
+/** The store signer, unless this store is blocked; null means fail closed. */
+function signerFor(file) {
+  return legacyFloorBlocked.has(file) ? null : storeSigner;
 }
 
 // Top-level await is valid in this ESM module; hydrate before accepting traffic.
@@ -688,12 +906,6 @@ function withWorkerContract(spec) {
 /** Long discipline docs for coordinators (also generated into COORDINATOR.md). */
 function coordinatorGuide() {
   return buildCoordinatorGuide({ version: VERSION, minVersion: MIN_BRIDGE_VERSION });
-}
-
-// Allow `orca-mcp --version` / `-V` without requiring auth (install smoke checks).
-if (process.argv.includes('--version') || process.argv.includes('-V')) {
-  process.stdout.write(`${VERSION}\n`);
-  process.exit(0);
 }
 
 const TOKEN = process.env.ORCA_BRIDGE_TOKEN || '';
@@ -815,8 +1027,7 @@ function originFor(req) {
 // (bare `orca` on Linux is the GNOME screen reader); else → orca.
 // See docs/design.md#orca-binary-resolution.
 function orcaBinary() {
-  if (process.env.ORCA_CLI_COMMAND) return process.env.ORCA_CLI_COMMAND;
-  return process.platform === 'linux' ? 'orca-ide' : 'orca';
+  return ORCA_BINARY.command;
 }
 
 // --- CLI transport: runOrcaCli contract from orca_terminal.mjs --------------
@@ -828,7 +1039,8 @@ async function runOrca(args, { timeoutMs = DEFAULT_TIMEOUT_MS, cwd, signal = cur
       timeout: Math.min(timeoutMs, MAX_TIMEOUT_MS),
       maxBuffer: MAX_BUFFER,
       cwd: cwd || process.env.HOME,
-      signal,
+      ...(signal ? { signal } : {}),
+      ...(ORCA_CHILD_ENV ? { env: ORCA_CHILD_ENV } : {}),
     });
     return { code: 0, stdout: stdout || '', stderr: stderr || '' };
   } catch (error) {
@@ -844,20 +1056,7 @@ async function runOrca(args, { timeoutMs = DEFAULT_TIMEOUT_MS, cwd, signal = cur
   }
 }
 
-// --- Parse --json envelope (adapted from orca_terminal.mjs) -----------------
-function findEnvelopeBody(stdout) {
-  const whole = String(stdout).trim();
-  if (!whole) return null;
-  const candidates = [whole, ...whole.split('\n').map((l) => l.trim()).reverse()];
-  for (const candidate of candidates) {
-    if (!candidate.startsWith('{')) continue;
-    try {
-      const parsed = JSON.parse(candidate);
-      if (parsed && typeof parsed === 'object') return parsed;
-    } catch { /* not an envelope — try previous candidate */ }
-  }
-  return null;
-}
+// --- Parse --json envelope: lib/envelope.mjs (shared with --doctor) ---------
 
 function tail(s) {
   const str = String(s || '');
@@ -871,21 +1070,24 @@ function describeRun(run, wantJson) {
     timedOut: run.timedOut,
   };
   if (run.spawnError === 'ENOENT') {
+    out.ok = false; // never read a launch failure as success
     out.error = `orca CLI not found (binary: ${orcaBinary()})`;
     return out;
   }
+  // One health decision, shared with --doctor (lib/envelope.mjs).
+  const verdict = classifyStatusRun(run, { wantJson });
   if (wantJson) {
     const body = findEnvelopeBody(run.stdout);
     if (body) {
       // Envelope is authoritative over the process exit code.
       out.envelope = body;
-      out.ok = body.ok === true;
+      out.ok = verdict.ok;
       if (run.stderr) out.stderrTail = tail(run.stderr);
       return out;
     }
     out.envelopeMissing = true; // broken transport or a command without envelopes
   }
-  out.ok = run.code === 0 && !run.spawnError && !run.timedOut;
+  out.ok = verdict.ok;
   out.stdout = tail(run.stdout);
   out.stderr = tail(run.stderr);
   return out;
@@ -944,6 +1146,11 @@ function applyCliOwnershipRedaction(described, _args, ownedHandles) {
  * Uses TTL cache so waves do not re-probe every call.
  * Throws RuntimeGuardError with code/reason/recovery.
  */
+/** True when a runOrca result ended because the request signal aborted it. */
+function probeWasCancelled(run) {
+  return run?.spawnError === 'ABORT_ERR' || currentRequestSignal()?.aborted === true;
+}
+
 async function ensureRuntimeReady({ force = false } = {}) {
   // Bridge process version is local — always check, no I/O.
   assertRuntimeReady({ version: VERSION, minVersion: MIN_BRIDGE_VERSION });
@@ -957,6 +1164,12 @@ async function ensureRuntimeReady({ force = false } = {}) {
   }
 
   const run = await runOrca(['status', '--json'], { timeoutMs: 15_000 });
+  if (probeWasCancelled(run)) {
+    // The caller went away: this says nothing about the runtime. Never cache it.
+    const err = new Error('request cancelled');
+    err.name = 'AbortError';
+    throw err;
+  }
   const probe = describeRun(run, true);
   // Cache both success and failure briefly so a dead runtime does not stampede.
   runtimeProbeCache.set(probe);
@@ -1134,7 +1347,99 @@ function staleFromDescribed(described, ackId) {
  * create a second tab mid-wave and fence task-create (regression on 0.2.11).
  * Order: trust pin → revalidate pin → env → title best-effort → create once.
  */
-async function resolveSenderTerminal({ force = false } = {}) {
+const withSenderResolveLock = createSerialLockMap();
+
+/**
+ * Sender resolution can create a coordinator tab and persist its pin, and it
+ * is reached from health (no orch lock) as well as from orch actions. One
+ * resolution per client at a time, detached from the caller's cancel, so two
+ * cold calls never create two tabs and a cancel never strands a half-made one.
+ */
+async function resolveSenderTerminal(opts = {}) {
+  const clientKey = currentClientKey();
+  // A mailbox request resolved its sender once; every later lookup in it
+  // (run-use, the check's --terminal) uses that same one (review 5, B5).
+  const pinned = requestContext.getStore()?.mailboxSender;
+  if (pinned && opts.force !== true) return { handle: pinned, source: 'request', clientKey };
+  const signal = currentRequestSignal();
+  return withSenderResolveLock(clientKey, () => {
+    // A caller cancelled while queued never starts discovery (it could
+    // create a coordinator tab nobody asked for any more). Once started, it
+    // runs to completion so a created tab is always pinned.
+    if (signal?.aborted) throw requestCancelledError();
+    const plan = senderPinPlan(senderCaches.get(clientKey), {
+      force: opts.force === true,
+      now: Date.now(),
+      ttlMs: SENDER_CACHE_TTL_MS,
+    });
+    const run = () => resolveSenderTerminalUnshared(opts);
+    if (plan.mode === 'trust_cache') return runDetachedFromCancel(run);
+    // Discovery may create a tab: serialize it across bridge processes of
+    // this user too, so two cold processes never both create one. Waiting for
+    // that lock stays cancellable; once it is held, a cancelled caller never
+    // starts discovery, and the pin another process just wrote is reloaded
+    // first so this one reuses its tab instead of creating another.
+    return withFileLock(senderLockPath(clientKey), async () => {
+      if (signal?.aborted) throw requestCancelledError();
+      await reloadPersistedPin(clientKey);
+      return runDetachedFromCancel(run);
+    }, { timeoutMs: 90_000, signal });
+  });
+}
+
+/** Adopt the durable pin for clientKey if another process wrote a newer one. */
+async function reloadPersistedPin(clientKey) {
+  const signer = signerFor(SENDER_PIN_STORE);
+  if (!signer) return;
+  try {
+    const res = await readSignedJsonFile(SENDER_PIN_STORE, signer);
+    if (!res.ok) return;
+    const v = res.payload && typeof res.payload === 'object' ? res.payload[clientKey] : null;
+    if (!v || typeof v.handle !== 'string' || !v.handle) return;
+    const cached = senderCaches.get(clientKey);
+    if (cached?.handle === v.handle) return;
+    senderCaches.set(clientKey, { handle: v.handle, at: 0, source: 'persisted', title: v.title || undefined });
+    rememberCoordinatorHandle(v.handle);
+  } catch {
+    /* keep the in-memory view; discovery revalidates it */
+  }
+}
+
+function senderLockPath(clientKey) {
+  const h = createHash('sha256').update(String(clientKey), 'utf8').digest('hex').slice(0, 16);
+  return path.join(os.homedir(), `.orca-bridge-sender-${h}.lock`);
+}
+
+function requestCancelledError() {
+  const err = new Error('request cancelled');
+  err.name = 'AbortError';
+  return err;
+}
+
+/**
+ * Repo the client last dispatched into, per client. A coordinator tab created
+ * later goes there (after ORCA_BRIDGE_DEFAULT_REPO), never into whatever
+ * project `worktree list` happens to show first.
+ */
+const senderRepoHints = new Map();
+
+function noteSenderRepoHint(clientKey, repo, kind = 'repo') {
+  const r = String(repo || '').trim();
+  if (r) senderRepoHints.set(clientKey, { selector: r, kind });
+}
+
+/** Worktree selector for a new coordinator tab, or null (with the reason). */
+async function coordinatorPlacement(clientKey) {
+  const hint = senderRepoHints.get(clientKey) || { selector: '', kind: 'repo' };
+  let repos = [];
+  if (!DEFAULT_REPO && hintNeedsRepoList(hint.selector, hint.kind)) {
+    const rl = await runJson(['repo', 'list', '--json'], { timeoutMs: 20_000, injectSender: false });
+    repos = envOk(rl) ? (rl.envelope?.result?.repos || []) : [];
+  }
+  return coordinatorWorktreeSelector({ defaultRepo: DEFAULT_REPO, hintRepo: hint.selector, hintKind: hint.kind, repos });
+}
+
+async function resolveSenderTerminalUnshared({ force = false, create = true } = {}) {
   const clientKey = currentClientKey();
   const clientTitle = senderTitleForClient(SENDER_TERMINAL_TITLE, clientKey);
   const cached = senderCaches.get(clientKey);
@@ -1229,32 +1534,24 @@ async function resolveSenderTerminal({ force = false } = {}) {
     }
   }
 
+  // A read-only caller (health) only discovers; the coordinator tab is made
+  // by the first orchestration call, which knows the repository in play.
+  if (!create) return null;
+
   // No discovery of random live terminals (mechanism A root cause: mid-wave recreate).
   // Create a durable coordinator shell tab dedicated to this client — once, then pin.
-  let worktreeSel = null;
-  if (DEFAULT_REPO) {
-    worktreeSel = DEFAULT_REPO.includes(':')
-      ? DEFAULT_REPO
-      : (DEFAULT_REPO.startsWith('/') ? `path:${DEFAULT_REPO}` : DEFAULT_REPO);
-  } else {
-    const wtl = await runJson(['worktree', 'list', '--limit', '50', '--json'], {
-      timeoutMs: 20_000,
-      injectSender: false,
-    });
-    const wts = envOk(wtl) ? (wtl.envelope?.result?.worktrees || []) : [];
-    const main = wts.find((w) => w.isMainWorktree) || wts[0];
-    if (main?.path) worktreeSel = `path:${main.path}`;
-    else if (main?.worktreeId) worktreeSel = `id:${main.worktreeId}`;
-  }
-
-  if (!worktreeSel) {
+  // Placement: ORCA_BRIDGE_DEFAULT_REPO, else the repo this client dispatches
+  // into. Never the first worktree Orca lists (an unrelated project).
+  const placement = await coordinatorPlacement(clientKey);
+  if (!placement) {
     throw new Error(
-      'no_sender_terminal: no live Orca terminal and cannot create coordinator. ' +
-      'Create any Orca terminal on this host, set ORCA_BRIDGE_SENDER_TERMINAL=term_…, ' +
-      'or set ORCA_BRIDGE_DEFAULT_REPO so the bridge can create ' +
-      `${clientTitle}.`,
+      'no_sender_terminal: no coordinator tab yet and no repository to create it in. ' +
+      'Dispatch with repo (it is created there), set ORCA_BRIDGE_DEFAULT_REPO, ' +
+      `or set ORCA_BRIDGE_SENDER_TERMINAL=term_… (title ${clientTitle}).`,
     );
   }
+  const worktreeSel = placement.selector;
+  log(`creating coordinator tab ${clientTitle} in ${worktreeSel} (${placement.source})`);
 
   const created = await runJson(
     [
@@ -1578,6 +1875,8 @@ async function dispatchWorker(args = {}) {
   const baseBranch = args.base_branch != null ? String(args.base_branch).trim() : '';
   const runIdProvided = args.run_id != null && String(args.run_id).trim() !== '';
   let runId = runIdProvided ? String(args.run_id).trim() : '';
+  // A coordinator tab this dispatch has to create goes into this repo.
+  noteSenderRepoHint(currentClientKey(), repo, worktree === 'current' ? 'worktree' : 'repo');
 
   const steps = [];
 
@@ -1672,6 +1971,7 @@ async function dispatchWorker(args = {}) {
   let worktreePath = null;
   let worktreeId = null;
   let workerLaunchCommand = null;
+  let launchKind = null;
 
   const isolationPlan = planIsolatedAgentPlacement(
     {
@@ -1869,7 +2169,15 @@ async function dispatchWorker(args = {}) {
     if (setup) wtArgv.push('--setup', setup);
     if (baseBranch) wtArgv.push('--base-branch', baseBranch);
 
-    const wtRes = await runJson(wtArgv, { timeoutMs: WORKER_START_TIMEOUT_MS });
+    // Orca ≥1.4 starts `--agent` per the user's Chat | CLI setting; a chat
+    // has no terminal to inject into, so ask for a terminal explicitly. An
+    // Orca without --surface refuses it while parsing (nothing created yet):
+    // retry once without it.
+    let wtRes = await runJson([...wtArgv, ...AGENT_SURFACE_ARGS], { timeoutMs: WORKER_START_TIMEOUT_MS });
+    if (isUnknownFlagRejection(wtRes, AGENT_SURFACE_ARGS[0])) {
+      steps.push({ step: 'worktree-create', note: 'orca has no --surface; retrying without it', ok: false });
+      wtRes = await runJson(wtArgv, { timeoutMs: WORKER_START_TIMEOUT_MS });
+    }
     steps.push({ step: 'worktree-create', ...wtRes });
     if (!envOk(wtRes)) {
       return {
@@ -1882,23 +2190,30 @@ async function dispatchWorker(args = {}) {
       };
     }
     const wr = wtRes.envelope?.result || {};
-    handle =
-      pick(wr, 'agentTerminalHandle') ||
-      pick(wr.startupTerminal, 'handle') ||
-      pick(wr, 'handle') ||
-      '';
-    worktreePath = pick(wr, 'path') || pick(wr.worktree, 'path') || null;
-    worktreeId = pick(wr, 'id') || null;
+    handle = worktreeCreateAgentHandle(wr);
+    launchKind = worktreeCreateLaunchKind(wr);
+    const loc = worktreeCreateLocation(wr);
+    worktreePath = loc.path;
+    worktreeId = loc.id;
   }
 
-    if (!handle) {
+  if (!handle) {
     return {
       ok: false,
       stage: 'place-agent',
       run_id: runId,
       task_id: taskId,
-      error: 'no agent terminal handle after create',
+      worktree: worktreePath,
+      error: launchKind && launchKind !== 'terminal'
+        ? `no agent terminal handle after create: Orca started the agent as "${launchKind}", not in a terminal`
+        : 'no agent terminal handle after create',
+      ...(launchKind ? { launch_kind: launchKind } : {}),
       steps,
+      next: {
+        action: 'fix',
+        detail: 'The worktree was created but no worker terminal is attached. Retry with worktree:"current" and repo:"path:<that worktree>", ' +
+          'or set Orca to start agents in a terminal. Do not dispatch into a new worktree again until this is fixed.',
+      },
     };
   }
 
@@ -2060,7 +2375,7 @@ async function dispatchWorker(args = {}) {
 
   // Authoritative ownership bind at dispatch-time only (NAS-248 P0 #4).
   // await/check must never create or reassign clientKey bindings.
-  await bindOwnedDispatch({
+  const ownershipBind = await bindOwnedDispatch({
     runId,
     dispatchId: dispatchId || null,
     terminalHandle: handle,
@@ -2093,6 +2408,18 @@ async function dispatchWorker(args = {}) {
     inject_recovered: injectRecovery.recovered === true,
     inject_landed: injectRecovery.landed,
     client_key: currentClientKey(),
+    // The worker is running either way; say so when its ownership did not
+    // reach the durable store, so the caller does not dispatch it again.
+    ...(dispatchId && ownershipBind && ownershipBind.durable === false
+      ? {
+          ownership_durable: false,
+          ownership_warning: ownershipBind.conflict
+            ? 'worker started, but the durable ownership store binds this dispatch to a different owner or terminal; this bridge follows that binding. Do not dispatch again.'
+            : (ownershipBind.ok === false
+              ? 'worker started, but the ownership bind was refused; release may need the dispatching client. Do not dispatch again.'
+              : 'worker started; ownership is not durable yet (retried on the next ownership write). Release still works until this bridge restarts. Do not dispatch again.'),
+        }
+      : {}),
     worker_isolation: workerIsolationHealth(WORKER_ISOLATION),
     worker_launch_command: workerLaunchCommand,
     worker_capability_minted: Boolean(workerCapability),
@@ -2102,7 +2429,7 @@ async function dispatchWorker(args = {}) {
     next: {
       action: 'await',
       detail:
-        'Poll: orca { action:"await", runId, waitMs:45000 }. Empty/timeout = continue. ' +
+        `Poll: orca { action:"await", runId, waitMs:${AWAIT_WINDOW.maxMs} }. Empty/timeout = continue. ` +
         'worker_done -> orca { action:"release", dispatchId, terminalHandle }. ' +
         'If inject_recovered=true, prompt was re-sent via terminal send --text … --enter plus a following empty --enter (Grok TUI draft buffer). ' +
         'Stuck TUI: terminal send --interrupt on the worker handle.',
@@ -2121,7 +2448,7 @@ async function awaitDispatch(args = {}) {
   }
   const runId = String(args.run_id || '').trim();
   if (!runId) throw new Error('run_id is required');
-  const waitMs = Math.min(Math.max(args.wait_ms ?? CHECK_WAIT_DEFAULT_MS, 0), CHECK_WAIT_MAX_MS);
+  const waitMs = Math.min(Math.max(args.wait_ms ?? AWAIT_WINDOW.defaultMs, 0), AWAIT_WINDOW.maxMs);
   const types = String(args.types || DEFAULT_WAIT_TYPES).trim() || DEFAULT_WAIT_TYPES;
 
   // Pin first — check --terminal and run-use --from must be the same durable handle.
@@ -2138,13 +2465,8 @@ async function awaitDispatch(args = {}) {
   let ackDropped = null;
 
   async function bindRun() {
-    const res = await runJson(
-      ['orchestration', 'run-use', '--id', runId, '--json'],
-      { timeoutMs: 30_000 },
-    );
+    const { res, ok } = await trackedRunUse(runId, sender.handle);
     useRes = res;
-    const ok = envOk(res) || res.envelope?.error?.code === 'already_bound';
-    if (ok) markRunBound(runId, sender.handle);
     return ok;
   }
 
@@ -2153,11 +2475,15 @@ async function awaitDispatch(args = {}) {
     ack,
   });
   ack = bindPlan.ack;
+  // A caller that cancelled before its read started gets nothing started:
+  // no run-use (it would move the binding), no consuming read.
+  if (currentCallerCancelled()) throw requestCancelledError();
   if (!bindPlan.runUse) {
     runUseSkipped = true;
   } else {
     await bindRun();
   }
+  if (currentCallerCancelled()) throw requestCancelledError();
 
   function buildCheckArgv(ackId) {
     const argv = ['orchestration', 'check', '--run', runId, '--json'];
@@ -2177,9 +2503,16 @@ async function awaitDispatch(args = {}) {
     );
   let staleInfo = ack ? staleFromDescribed(described, ack) : null;
 
+  // A cancelled caller's read finishes (its batch is stashed by the caller
+  // side), but it never rebinds or retries: by now the coordinator may have
+  // moved to another run, and run-use for this one would fence that.
+  const callerGone = currentCallerCancelled();
+  if (callerGone && (fence || (staleInfo && ack))) {
+    log(`await for ${runId}: caller cancelled; not rebinding or retrying (${fence ? 'consumer_fenced' : 'stale ack'})`);
+  }
   // Stale in-memory bind (stolen by another client, or process disagreed with runtime):
   // rebind once; drop ack if any.
-  if (fence) {
+  if (fence && !callerGone) {
     const ok = await bindRun();
     if (ack) {
       ackDropped = {
@@ -2188,16 +2521,22 @@ async function awaitDispatch(args = {}) {
       };
       ack = null;
     }
-    // Retry check without the fenced ack (and after rebind).
-    described = await runJson(buildCheckArgv(null), { timeoutMs: waitMs + 30_000 });
-    env = described.envelope || {};
-    fence =
-      env.error?.code === 'consumer_fenced' ||
-      /consumer_fenced|not run_|fenced consumer|no longer bound/i.test(
-        String(env.error?.message || env.error?.code || ''),
-      );
+    if (currentCallerCancelled()) {
+      // Cancelled while the rebind ran: it settles (the next call waited for
+      // it), but no second consuming read starts for a caller who is gone.
+      log(`await for ${runId}: caller cancelled during the rebind; not retrying the read`);
+    } else {
+      // Retry check without the fenced ack (and after rebind).
+      described = await runJson(buildCheckArgv(null), { timeoutMs: waitMs + 30_000 });
+      env = described.envelope || {};
+      fence =
+        env.error?.code === 'consumer_fenced' ||
+        /consumer_fenced|not run_|fenced consumer|no longer bound/i.test(
+          String(env.error?.message || env.error?.code || ''),
+        );
+    }
     staleInfo = null;
-  } else if (staleInfo && ack) {
+  } else if (staleInfo && ack && !callerGone) {
     const staleAction = decideStaleAckAction({
       ackId: ack,
       staleHint: staleInfo.hint,
@@ -2310,9 +2649,8 @@ async function awaitDispatch(args = {}) {
 
   // --- NAS-240: liveness from dispatch registry + optional terminal activity ---
   const ck = currentClientKey();
-  const ownedEntries = dispatchRegistry
-    .list({ clientKey: ck })
-    .filter((d) => d.runId === runId || (d.dispatchId && owned.has(String(d.dispatchId))));
+  // Only this run's rows: liveness and counters never move onto another run's worker.
+  const ownedEntries = rowsForAwaitRun(dispatchRegistry.list({ clientKey: ck }), runId, owned);
   // Prefer entries still running / recently updated for this run.
   let primaryEntry =
     ownedEntries.find((d) => d.status === 'running') ||
@@ -2495,7 +2833,8 @@ async function releaseWorker(args = {}) {
     senderCaches,
     coordinatorHandles,
   };
-  return executeReleaseWorker(args, {
+  const releasedIds = new Set();
+  const result = await executeReleaseWorker(args, {
     clientKey: currentClientKey(),
     ownershipDeps,
     runJson,
@@ -2503,7 +2842,12 @@ async function releaseWorker(args = {}) {
     pick,
     releaseRefusesCoordinator,
     coordinatorHandles,
-    upsertDispatch: (id, row) => dispatchRegistry.upsert(id, row),
+    upsertDispatch: (id, row) => {
+      const next = dispatchRegistry.upsert(id, row);
+      if (next?.status === 'released') releasedIds.add(String(next.dispatchId));
+      return next;
+    },
+    // Isolated workers other bridge processes may still run (durable store).
     purgeWorkerCreds: async (opts = {}) => {
       const did = opts.dispatchId != null ? String(opts.dispatchId).trim() : '';
       const out = { ok: true, cap: null, creds: null };
@@ -2516,20 +2860,29 @@ async function releaseWorker(args = {}) {
           out.cap = { ok: false, error: String(e?.message || e) };
         }
       }
-      if (opts.creds === false) {
-        out.creds = { skipped: 'other_live_isolated_dispatch' };
-        return out;
-      }
-      try {
-        await execFile('sudo', ['-n', SEED_HELPER, 'purge']);
-        out.creds = { ok: true };
-      } catch (e) {
-        out.ok = false;
-        out.creds = { ok: false, error: String(e?.message || e) };
-      }
+      // The shared worker credentials are not removed on release (host-wide;
+      // a release cannot prove no other worker still needs them).
+      out.creds = { skipped: 'shared_credentials_kept_on_release' };
       return out;
     },
   });
+  // Persist the owner-checked release itself: the merge only ever moves a
+  // durable row forward to `released`, so a restart cannot restore it as
+  // running.
+  for (const id of releasedIds) {
+    const persisted = await persistReleaseTransition(id);
+    if (!persisted || !result || typeof result !== 'object') continue;
+    // The file transaction can succeed while THIS release did not land (a
+    // conflicting durable row was kept): confirm the specific row.
+    if (persisted.conflicts?.includes(id)) {
+      result.ownership_durable = false;
+      result.ownership_warning = 'released here, but the durable store binds this dispatch differently; a restarted bridge may still list it';
+    } else if (!(persisted.ok === true && persisted.durable?.includes(id))) {
+      result.ownership_durable = false;
+      result.ownership_warning = 'released, but the release is not durable yet (retried on the next ownership write)';
+    }
+  }
+  return result;
 }
 
 
@@ -2653,13 +3006,24 @@ function pickArgs(args = {}) {
 async function healthPayload({ verbose = false } = {}) {
   const probeRun = await runOrca(['status', '--json'], { timeoutMs: 15_000 });
   const probe = describeRun(probeRun, true);
-  // Keep lazy gate warm so the next dispatch/await skips a probe within TTL.
-  runtimeProbeCache.set(probe);
+  // Keep lazy gate warm so the next dispatch/await skips a probe within TTL —
+  // unless the probe was cut short by a cancel, which says nothing about Orca.
+  if (!probeWasCancelled(probeRun)) runtimeProbeCache.set(probe);
+  if (currentRequestSignal()?.aborted) throw requestCancelledError();
   const versionOk = versionGte(VERSION, MIN_BRIDGE_VERSION);
   let sender = null;
   try {
-    sender = await resolveSenderTerminal();
+    // Health is observational: find the coordinator tab, never create one.
+    sender = await resolveSenderTerminal({ create: false });
+    if (!sender) {
+      sender = {
+        ok: false,
+        pending: true,
+        note: 'no coordinator tab yet; the first dispatch creates it in its repository (or ORCA_BRIDGE_DEFAULT_REPO)',
+      };
+    }
   } catch (e) {
+    if (e?.name === 'AbortError') throw e;
     sender = { ok: false, error: String(e?.message || e) };
   }
   const full = {
@@ -2674,6 +3038,7 @@ async function healthPayload({ verbose = false } = {}) {
       protocolTarget: PROTOCOL_TARGET,
     },
     orcaBinary: orcaBinary(),
+    orcaBinarySource: ORCA_BINARY.source,
     defaultAgent: DEFAULT_AGENT,
     defaultRepo: DEFAULT_REPO || null,
     senderTerminal: sender && sender.handle
@@ -2758,6 +3123,17 @@ async function healthPayload({ verbose = false } = {}) {
 }
 
 
+/** Wait (cancellably) for run-use calls a cancelled request left landing. */
+async function settleBindings(clientKey, signal) {
+  if (!bindingGate.size(clientKey)) return;
+  try {
+    await bindingGate.settled(clientKey, signal);
+  } catch (e) {
+    if (e?.name === 'AbortError') throw requestCancelledError();
+    throw e;
+  }
+}
+
 async function callTool(name, args = {}) {
   const a = pickArgs(args);
   let op = TOOL_ALIASES[name] || name;
@@ -2795,14 +3171,253 @@ async function callTool(name, args = {}) {
   const needsOrchLock = op === 'dispatch' || op === 'await' || op === 'release' || op === 'check'
     || (op === 'cli' && Array.isArray(a.args) && a.args[0] === 'orchestration');
   if (needsOrchLock) {
-    return withAbortableLock(
-      withClientOrchLock,
-      currentClientKey(),
-      currentRequestSignal(),
-      () => callToolUnlocked(op, a),
-    );
+    const clientKey = currentClientKey();
+    const signal = currentRequestSignal();
+    if (op === 'await' || op === 'check') {
+      // A consuming call that has started runs to completion (its CLI child is
+      // not killed: newer Orca marks a returned batch handled), and a batch
+      // whose caller went away is kept for this client's next matching call.
+      return withClientOrchLock(clientKey, async () => {
+        if (signal?.aborted) throw requestCancelledError(); // never started: nothing consumed
+        await settleBindings(clientKey, signal);
+        return mailboxCallWithRedelivery(op, a, clientKey, signal);
+      });
+    }
+    // dispatch / release / orchestration cli are mutations: a cancel must not
+    // stop them half way (a created terminal without its ownership bind, or
+    // bookkeeping racing the next mutation). Once started they run to
+    // completion under the lock, detached from the request signal; only the
+    // response is dropped. One cancelled while still waiting for the lock
+    // never starts.
+    return withClientOrchLock(clientKey, async () => {
+      if (signal?.aborted) throw requestCancelledError();
+      await settleBindings(clientKey, signal);
+      return runDetachedFromCancel(() => callToolUnlocked(op, a));
+    });
   }
   return callToolUnlocked(op, a);
+}
+
+const mailboxRedelivery = createRedeliveryStash({
+  // Persisted (0600, under the audit dir) so a batch survives a bridge
+  // restart and is visible to the user's other bridge process.
+  filePath: path.join(AUDIT_DIR, 'mailbox-redelivery.json'),
+  onEvict: (key) => console.error(`WARN: dropped an undelivered mailbox batch (${key}): stash full or expired`),
+  onDegraded: (e) => console.error(
+    `WARN: mailbox redelivery file unavailable (${e?.code || e?.message || e}); ` +
+      'keeping undelivered batches in this process only',
+  ),
+});
+
+/**
+ * Register a callback for the fate of this request's response:
+ * fn(true) once the transport reported the write succeeded, fn(false) when the
+ * response was not written (cancelled, write error, reader gone). Returns
+ * false when the transport gives no such report (HTTP): the caller must then
+ * treat returning the result as delivery.
+ */
+function onResponseOutcome(fn) {
+  const hooks = requestContext.getStore()?.responseHooks;
+  if (!Array.isArray(hooks)) return false;
+  hooks.push(fn);
+  return true;
+}
+
+/** Keep a claimed batch until its response is out; release it otherwise. */
+function settleClaimOnResponse(key, id, op) {
+  const tracked = onResponseOutcome((delivered) => {
+    try {
+      if (delivered) mailboxRedelivery.retire(key, id);
+      else {
+        mailboxRedelivery.release(key, id);
+        log(`kept a ${op} batch whose response was not delivered, for re-delivery (${key})`);
+      }
+    } catch (e) {
+      console.error(`WARN: mailbox redelivery bookkeeping failed (${key}): ${e?.message || e}`);
+    }
+  });
+  if (!tracked) mailboxRedelivery.retire(key, id);
+}
+
+
+/**
+ * Mailbox key from what the call will actually poll (resolved sender, run,
+ * types). The sender is resolved ONCE and pinned for the rest of the request
+ * (binding, the consuming read, replay), so the batch is always filed under
+ * the mailbox it came from. A keyable read whose sender cannot be resolved
+ * returns `error` instead: a consuming read without a replay address could
+ * take a batch nobody can get back.
+ * @returns {Promise<{ key: string|null, sender?: string, error?: object }>}
+ */
+async function resolveMailboxKey(op, clientKey, a) {
+  if (!mailboxKey(op, clientKey, a)) return { key: null }; // not keyable: no sender lookup
+  let sender;
+  try {
+    sender = await resolveSenderTerminal();
+  } catch (e) {
+    if (e?.name === 'AbortError') throw e;
+    return { key: null, error: await noSenderForMailbox(op, e) };
+  }
+  if (!sender?.handle) return { key: null, error: await noSenderForMailbox(op, null) };
+  return {
+    key: mailboxKey(op, clientKey, a, { sender: sender.handle, defaultTypes: DEFAULT_WAIT_TYPES }),
+    sender: sender.handle,
+  };
+}
+
+async function noSenderForMailbox(op, e) {
+  // A sender lookup also fails when Orca itself is not reachable: report that
+  // (the runtime guard's actionable error), not "retry sender discovery".
+  try {
+    await ensureRuntimeReady();
+  } catch (re) {
+    return runtimeGuardRejection(re);
+  }
+  return {
+    ok: false,
+    error: {
+      code: 'no_sender_terminal',
+      message: `coordinator terminal not resolved${e ? `: ${String(e?.message || e)}` : ''}; nothing was read from the mailbox`,
+    },
+    next: { action: op, detail: `Re-call ${op}; no message was consumed.` },
+  };
+}
+
+/**
+ * await / consuming check with re-delivery.
+ *  - A started consuming call is detached from cancel, so the CLI is never
+ *    killed after Orca may already have marked the batch handled. A peek
+ *    consumes nothing and stays cancellable.
+ *  - Every delivered batch is stored as a claim until the transport reports
+ *    its response written; if the write fails or the caller cancelled, it
+ *    goes back to the queue for the next identical call (`redelivered: true`).
+ *  - A call carrying an ack still runs against Orca exactly once so the ack
+ *    is applied; its outcome is attached to a replayed batch (`ack_result`),
+ *    and anything new it returns is queued behind the stashed batch.
+ */
+/**
+ * Consuming calls whose caller cancelled while they still run. The client's
+ * orch lock is released at the cancel (the call itself goes on, detached), so
+ * the next call never queues behind the rest of a dead caller's window.
+ */
+const inflightConsumers = createInflightConsumers();
+/** Cancelled mailbox reads allowed to keep running at once (outside the stdio limiter). */
+const MAX_DETACHED_CONSUMERS = 8;
+
+/** The wait window a mailbox call asks for, clamped like await/check do. */
+function mailboxWindowMs(a) {
+  const n = Number(a.waitMs ?? AWAIT_WINDOW.defaultMs);
+  return Math.min(Math.max(Number.isFinite(n) ? n : AWAIT_WINDOW.defaultMs, 0), AWAIT_WINDOW.maxMs);
+}
+
+async function mailboxCallWithRedelivery(op, a, clientKey, signal) {
+  const consuming = mailboxKey(op, clientKey, a) != null || (op === 'check' && a.all && !a.peek);
+  if (!consuming) return callToolUnlocked(op, a); // peek: cancellable, nothing to keep
+  const startedAt = Date.now();
+  const resolved = await resolveMailboxKey(op, clientKey, a);
+  if (resolved.error) return resolved.error; // nothing started, nothing consumed
+  const key = resolved.key;
+  const store = requestContext.getStore();
+  if (resolved.sender && store) store.mailboxSender = resolved.sender;
+  let callArgs = a;
+  // A cancelled call on this same mailbox may still be polling Orca. Join it
+  // (within our own window): a batch it gets is stashed and handed to us
+  // below. Running a second consumer beside it would only race it.
+  const running = key ? inflightConsumers.joinable(key) : null;
+  if (running) {
+    const windowMs = mailboxWindowMs(a);
+    const outcome = await waitSettledWithin(running, windowMs, signal);
+    log(`${op} joined a cancelled ${op} still polling this mailbox (${outcome}) (${key})`);
+    if (!mailboxRedelivery.has(key) && windowMs > 0) {
+      // Poll for what is left of our window; when it is spent, one immediate
+      // (no --wait) read so the call still ends within its window.
+      const left = windowMs - (Date.now() - startedAt);
+      callArgs = { ...a, waitMs: left >= 1_000 ? left : 0 };
+    }
+  }
+  const hasAck = a.ack != null && String(a.ack).trim() !== '';
+  if (key && mailboxRedelivery.has(key)) {
+    let fresh = null;
+    if (hasAck) {
+      // A batch is ready to hand back: apply the ack without waiting for
+      // another one (no --wait), whatever window the call asked for.
+      fresh = await runDetachedFromCancel(() => callToolUnlocked(op, { ...a, waitMs: 0 }));
+      if (ackFailed(fresh) && !hasMailboxDelivery(fresh)) return fresh; // ack rejected: say so
+      if (hasMailboxDelivery(fresh)) mailboxRedelivery.put(key, fresh);
+    }
+    if (signal?.aborted) throw requestCancelledError(); // leave it stashed
+    const claimed = mailboxRedelivery.claim(key);
+    if (claimed) {
+      log(`redelivering a ${op} batch the caller never received (${key})`);
+      settleClaimOnResponse(key, claimed.id, op);
+      return {
+        ...claimed.result,
+        redelivered: true,
+        ...(fresh ? { ack_result: ackOutcomeOf(fresh) } : {}),
+      };
+    }
+    // Another process drained it meanwhile: never run the ack a second time.
+    if (fresh) return fresh;
+  }
+  // The CLI call runs to completion even if the caller cancels (Orca may
+  // already have marked the batch handled); the caller's wait does not.
+  let stashed = false;
+  const stashForCancelledCaller = (result) => {
+    if (stashed || !key || !hasMailboxDelivery(result)) return;
+    stashed = true;
+    mailboxRedelivery.put(key, result);
+    log(`kept a ${op} batch whose caller cancelled, for re-delivery (${key})`);
+  };
+  // Cancelled during sender discovery or the join: nothing started, nothing
+  // consumed. Checked right before the read so no started read goes untracked.
+  if (signal?.aborted) throw requestCancelledError();
+  // Cancelled reads keep running outside the stdio limiter; bound them.
+  if (inflightConsumers.detachedCount >= MAX_DETACHED_CONSUMERS) {
+    return {
+      ok: false,
+      error: { code: 'mailbox_busy', message: `${inflightConsumers.detachedCount} cancelled mailbox reads are still finishing` },
+      next: { action: op, detail: `Re-call ${op} in a few seconds; earlier cancelled reads keep their batches for it.` },
+    };
+  }
+  const work = (async () => {
+    const result = await runDetachedFromCancel(() => callToolUnlocked(op, callArgs));
+    if (signal?.aborted) stashForCancelledCaller(result);
+    return result;
+  })();
+  // Every started consumer is tracked until it settles (shutdown drains all
+  // of them); a cancelled one becomes joinable for the next identical call.
+  const tracked = inflightConsumers.start(key || `${op}|${clientKey}|unkeyed`, work);
+  if (signal) {
+    const onAbort = () => tracked.detach();
+    signal.addEventListener('abort', onAbort, { once: true });
+    work.then(() => signal.removeEventListener('abort', onAbort), () => signal.removeEventListener('abort', onAbort));
+  }
+  // On cancel this rejects at once: the lock is released while `work` goes on.
+  const result = await raceAbort(work, signal);
+  if (key && hasMailboxDelivery(result)) {
+    if (signal?.aborted) {
+      stashForCancelledCaller(result);
+    } else if (Array.isArray(requestContext.getStore()?.responseHooks)) {
+      // The transport reports the write: keep a copy until it is out.
+      const id = mailboxRedelivery.putClaimed(key, result);
+      settleClaimOnResponse(key, id, op);
+    }
+  }
+  return result;
+}
+
+function runDetachedFromCancel(fn) {
+  const store = requestContext.getStore();
+  if (!store?.signal) return fn();
+  // The work is no longer killed by the caller's cancel, but it can still ask
+  // whether that caller went away (currentCallerCancelled) before starting
+  // anything new, such as a rebind or a retry.
+  return requestContext.run({ ...store, signal: undefined, callerSignal: store.signal }, fn);
+}
+
+/** True inside detached work whose caller has since cancelled. */
+function currentCallerCancelled() {
+  return requestContext.getStore()?.callerSignal?.aborted === true;
 }
 
 async function callToolUnlocked(op, a) {
@@ -2844,7 +3459,7 @@ async function callToolUnlocked(op, a) {
   }
 
   if (op === 'check') {
-    const waitMs = Math.min(Math.max(a.waitMs ?? CHECK_WAIT_DEFAULT_MS, 0), CHECK_WAIT_MAX_MS);
+    const waitMs = Math.min(Math.max(a.waitMs ?? AWAIT_WINDOW.defaultMs, 0), AWAIT_WINDOW.maxMs);
     const types = a.types != null ? String(a.types) : DEFAULT_WAIT_TYPES;
     let ack = a.ack != null && String(a.ack).trim() !== '' ? String(a.ack).trim() : null;
     let ackDropped = null;
@@ -2856,20 +3471,17 @@ async function callToolUnlocked(op, a) {
     if (types) argv.push('--types', types);
     if (waitMs > 0) argv.push('--wait', '--timeout-ms', String(waitMs));
     argv.push('--json');
-    // Rebind only when not already bound (same rule as await — preserve ack generation).
+    // Same bind rule as await (planAwaitBindAndAck): never run-use while
+    // consuming an ack, even when this process has no binding yet (e.g. after
+    // a restart that replayed a stashed batch). run-use bumps the consumer
+    // generation, which would make the ack the caller holds stale.
     // NAS-248 P0 #4: check must not registerOwnedDispatch / claim ownership.
     if (a.runId) {
       const rid = String(a.runId);
       const sender = await resolveSenderTerminal();
-      if (!isRunBound(rid, sender.handle)) {
-        const useRes = await runJson(
-          ['orchestration', 'run-use', '--id', rid, '--json'],
-          { timeoutMs: 30_000 },
-        );
-        if (envOk(useRes) || useRes.envelope?.error?.code === 'already_bound') {
-          markRunBound(rid, sender.handle);
-        }
-      }
+      const bindPlan = planAwaitBindAndAck({ bound: isRunBound(rid, sender.handle), ack });
+      if (currentCallerCancelled()) throw requestCancelledError();
+      if (bindPlan.runUse) await trackedRunUse(rid, sender.handle);
     }
     try {
       argv = await withSender(argv);
@@ -2883,10 +3495,11 @@ async function callToolUnlocked(op, a) {
         },
       };
     }
+    if (currentCallerCancelled()) throw requestCancelledError();
     let run = await runOrca(argv, { timeoutMs: waitMs + 30_000 });
     let described = describeRun(run, true);
     let staleInfo = ack ? staleFromDescribed(described, ack) : null;
-    if (staleInfo && ack) {
+    if (staleInfo && ack && !currentCallerCancelled()) {
       // Drop bad ack (often messages[].id) and retry once without it.
       ackDropped = {
         deliveryId: ack,
@@ -3004,7 +3617,7 @@ async function handleRpc(msg, { sessionId } = {}) {
           serverInfo: { name: 'orca-bridge', version: VERSION },
           instructions:
             'orca-bridge v' + VERSION + ' (min ' + MIN_BRIDGE_VERSION + '). Single tool `orca` + action. ' +
-            'Workers: dispatch → await(waitMs:45000)×N → worker_done → release(dispatchId,terminalHandle). ' +
+            `Workers: dispatch → await(waitMs:${AWAIT_WINDOW.maxMs})×N → worker_done → release(dispatchId,terminalHandle). ` +
             'Runtime/version self-checked lazily on dispatch/await/release (errors include code+recovery). ' +
             'Empty await carries liveness active|idle|stalled|unknown — re-call while active/idle; stalled → diagnose (peek/ping/release+report). ' +
             'question → cli orchestration reply then await+ack. Prefer summary.status over next.action; honor liveness on empty. ' +
@@ -3074,7 +3687,10 @@ async function handleRpc(msg, { sessionId } = {}) {
       try {
         const result = await callTool(toolName, toolArgs);
         const durationMs = Date.now() - started;
-        log(`tool ${toolName} action=${action} ok ${durationMs}ms`);
+        const failedCode = isFailedToolResult(result)
+          ? String(result.error?.code || result.code || result.stage || result.mode || 'ok:false')
+          : null;
+        log(`tool ${toolName} action=${action} ${failedCode ? `FAILED ${failedCode}` : 'ok'} ${durationMs}ms`);
         try {
           auditLog.appendEvent({
             tool: toolName || 'orca',
@@ -3087,15 +3703,9 @@ async function handleRpc(msg, { sessionId } = {}) {
         } catch (ae) {
           log(`audit append WARN ${ae.message || ae}`);
         }
-        // Back-compat: existing coordinators parse content[0].text JSON.
-        const payload = {
-          content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
-          isError: false,
-        };
-        // structuredContent for health + await (outputSchema on tool).
-        if (STRUCTURED_OUTPUT_ACTIONS.has(action) && result && typeof result === 'object') {
-          payload.structuredContent = result;
-        }
+        // structuredContent for health + await (outputSchema on tool); a
+        // payload with ok:false is a tool error (isError) for MCP clients.
+        const payload = toolCallPayload(result, { structured: STRUCTURED_OUTPUT_ACTIONS.has(action) });
         return {
           response: rpcResult(id, payload),
           sessionId,
@@ -3660,79 +4270,281 @@ function logStateOwnershipWarnings() {
  * Auth is env-only (ORCA_BRIDGE_TOKEN already required at boot). No OAuth browser flow.
  * Shared handleRpc / callTool — identical tool surface to HTTP mode.
  */
+let stdoutClosed = false;
+let stdoutPendingWrites = 0;
+/**
+ * Output backpressure: past STDOUT_HIGH_WATER unflushed messages the stdio
+ * loop stops reading input (no new requests, pings or cancels produce more
+ * output) until the reader drains to STDOUT_LOW_WATER. Progress heartbeats are
+ * skipped while anything above the low-water mark is pending.
+ */
+const STDOUT_HIGH_WATER = 256;
+const STDOUT_LOW_WATER = 64;
+/** @type {(paused: boolean) => void} */
+let onStdoutPressure = () => {};
+/** @type {(() => void)[]} */
+let stdoutDrainWaiters = [];
+
+/**
+ * Resolves once this message has been handed to the OS: true when the write
+ * succeeded, false when it failed or stdout was already closed. A successful
+ * OS write is not proof that the client processed the message, but a failed
+ * one is proof that it did not.
+ */
 function writeStdioMessage(msg) {
+  if (stdoutClosed) return Promise.resolve(false);
   // Compact single-line JSON; embedded newlines in string values are escaped.
-  process.stdout.write(JSON.stringify(msg) + '\n');
+  stdoutPendingWrites += 1;
+  if (stdoutPendingWrites === STDOUT_HIGH_WATER) onStdoutPressure(true);
+  return new Promise((resolve) => {
+    let line;
+    try {
+      line = JSON.stringify(msg) + '\n';
+    } catch {
+      line = JSON.stringify(rpcError(msg?.id ?? null, -32603, 'response not serializable')) + '\n';
+    }
+    process.stdout.write(line, (err) => {
+      stdoutPendingWrites -= 1;
+      if (stdoutPendingWrites === STDOUT_LOW_WATER) onStdoutPressure(false);
+      if (stdoutPendingWrites === 0) {
+        const waiters = stdoutDrainWaiters;
+        stdoutDrainWaiters = [];
+        for (const w of waiters) w();
+      }
+      resolve(!err && !stdoutClosed);
+    });
+  });
+}
+
+/** Resolves once every response handed to stdout has been flushed (or stdout closed). */
+function stdoutFlushed() {
+  if (stdoutPendingWrites === 0 || stdoutClosed) return Promise.resolve();
+  return new Promise((resolve) => stdoutDrainWaiters.push(resolve));
 }
 
 function startStdioServer() {
   const clientKey = 'master'; // env master token; same identity as bearer-master over HTTP
   let sessionId = '';
   let shuttingDown = false;
+  // `initialize` runs exclusively; every later request waits for it to settle.
+  // Everything else runs concurrently (orch mutations are still serialized per
+  // client by withClientOrchLock), so ping / cancel / a second call are never
+  // stuck behind a long dispatch or await. See lib/stdio-session.mjs.
+  let initGate = Promise.resolve();
+  /** @type {Map<string, { controller: AbortController, promise: Promise<void> }>} */
+  const inflight = new Map();
 
-  const shutdown = (reason) => {
-    if (shuttingDown) return;
+  const concurrency = resolveStdioConcurrency(process.env);
+  const limiter = createConcurrencyLimiter(concurrency);
+  let aborting = false;
+
+  const abortInflight = (reason) => {
+    if (aborting) return;
+    aborting = true;
+    for (const { controller } of inflight.values()) controller.abort(new Error(`shutdown: ${reason}`));
+  };
+
+  // EOF drains gracefully; the first SIGINT/SIGTERM escalates the same drain
+  // to an abort (reads are killed; started mutations, which ignore cancel,
+  // still finish and persist). Only a SECOND termination signal forces exit.
+  // A closed output pipe (EPIPE) joins the drain like an abort but never
+  // counts as a signal, so it cannot cut a mutation's cleanup short.
+  let terminationSignals = 0;
+  const onSignal = (sig) => {
+    terminationSignals += 1;
+    if (terminationSignals >= 2) {
+      log(`stdio forced exit (${sig}) inflight=${inflight.size}`);
+      const timer = setTimeout(() => process.exit(1), 1_000);
+      timer.unref?.();
+      stdoutFlushed().finally(() => process.exit(1));
+      return;
+    }
+    shutdown(sig, { abort: true });
+  };
+  const shutdown = (reason, { abort = false } = {}) => {
+    if (abort) abortInflight(reason);
+    if (shuttingDown) {
+      if (abort) log(`stdio shutdown escalated (${reason}) inflight=${inflight.size}`);
+      return;
+    }
     shuttingDown = true;
-    log(`stdio shutdown (${reason})`);
+    log(`stdio shutdown (${reason}) inflight=${inflight.size}`);
     try { rl.close(); } catch { /* already closed */ }
-    // Drain in-flight RPC before exit so the last response is not dropped.
-    Promise.resolve(chain)
-      .catch(() => {})
+    // Drain in-flight RPC and flush their responses before exit, so a client
+    // that closed stdin after its last request still gets whole NDJSON lines.
+    // Cancelled consuming calls still polling Orca finish too, so a batch
+    // they take is stashed for re-delivery instead of lost with the process.
+    Promise.allSettled([...inflight.values()].map((x) => x.promise))
+      .then(() => inflightConsumers.settledAll())
+      .then(() => stdoutFlushed())
       .finally(() => process.exit(0));
   };
+
+  process.stdout.on('error', (e) => {
+    // Reader went away (EPIPE): nothing can be delivered any more.
+    stdoutClosed = true;
+    const waiters = stdoutDrainWaiters;
+    stdoutDrainWaiters = [];
+    for (const w of waiters) w();
+    log(`stdio stdout error (${e?.code || e?.message || e}); stopping`);
+    shutdown('stdout-closed', { abort: true });
+  });
 
   const rl = createInterface({
     input: process.stdin,
     crlfDelay: Infinity,
     terminal: false,
   });
+  onStdoutPressure = (paused) => {
+    if (shuttingDown) return;
+    if (paused) {
+      log(`stdio output backlog (${stdoutPendingWrites} unflushed); pausing input`);
+      rl.pause();
+    } else {
+      rl.resume();
+    }
+  };
 
-  // Serialize RPC handling so concurrent lines still run in order.
-  let chain = Promise.resolve();
+  /** Progress heartbeats from acceptance (also while queued) until settle. */
+  function startProgress(msg, controller) {
+    const progressToken = progressTokenFor(msg);
+    if (progressToken == null || STDIO_PROGRESS_MS <= 0) return () => {};
+    const startedMs = Date.now();
+    let n = 0;
+    const timer = setInterval(() => {
+      if (controller.signal.aborted) return;
+      if (stdoutPendingWrites > STDOUT_LOW_WATER) return; // reader is behind: skip a heartbeat
+      n += 1;
+      writeStdioMessage(progressNotification(progressToken, n, Date.now() - startedMs, msg));
+    }, STDIO_PROGRESS_MS);
+    timer.unref?.();
+    return () => clearInterval(timer);
+  }
+
+  // Resolves only after the response has been handed to stdout, so a
+  // concurrency slot also bounds output still buffered for a slow reader.
+  function runRequest(msg, controller) {
+    /** @type {((delivered: boolean) => void)[]} */
+    const responseHooks = [];
+    const settle = (delivered) => {
+      for (const fn of responseHooks.splice(0)) {
+        try { fn(delivered); } catch (e) { log(`stdio response hook ERROR ${e?.message || e}`); }
+      }
+      return undefined;
+    };
+    return requestContext.run(
+      { clientKey, sessionId, authKind: 'stdio-env', signal: controller.signal, responseHooks },
+      () => handleRpc(msg, { sessionId }),
+    ).then((handled) => {
+      if (handled.sessionId) sessionId = handled.sessionId;
+      // MCP: after notifications/cancelled the receiver SHOULD NOT respond.
+      if (controller.signal.aborted) return settle(false);
+      // Delivered = written AND not cancelled meanwhile: a client that sent
+      // notifications/cancelled during a pending write discards the line, so
+      // the batch stays queued for its next call.
+      if (handled.response != null) {
+        return writeStdioMessage(handled.response).then((ok) => settle(responseDelivered(ok, controller.signal)));
+      }
+      return settle(false);
+    }, (e) => {
+      if (controller.signal.aborted) {
+        log(`stdio rpc cancelled ${msg.method} id=${msg.id}`);
+        return settle(false);
+      }
+      log(`stdio rpc ERROR ${e?.message || e}`);
+      settle(false);
+      if (msg.id !== undefined && msg.id !== null) {
+        return writeStdioMessage(rpcError(msg.id, -32603, e?.message || String(e)));
+      }
+      return undefined;
+    });
+  }
 
   rl.on('line', (line) => {
     const trimmed = line.trim();
-    if (!trimmed) return;
-    chain = chain.then(async () => {
-      if (shuttingDown) return;
-      let msg;
-      try {
-        msg = JSON.parse(trimmed);
-      } catch (e) {
-        writeStdioMessage(rpcError(null, -32700, 'parse error: ' + e.message));
-        return;
-      }
-      if (Array.isArray(msg)) {
-        writeStdioMessage(rpcError(null, -32600, 'batching not supported'));
-        return;
-      }
-      log(`stdio rpc ${msg.method || '(response)'} client=${clientKey}`);
-      try {
-        const handled = await requestContext.run(
-          { clientKey, sessionId, authKind: 'stdio-env' },
-          () => handleRpc(msg, { sessionId }),
-        );
-        if (handled.sessionId) sessionId = handled.sessionId;
-        if (handled.response != null) writeStdioMessage(handled.response);
-      } catch (e) {
-        const id = msg && typeof msg === 'object' ? msg.id : null;
-        if (id !== undefined && id !== null) {
-          writeStdioMessage(rpcError(id, -32603, e.message || String(e)));
-        }
-        log(`stdio rpc ERROR ${e.message || e}`);
-      }
-    }).catch((e) => {
-      log(`stdio chain ERROR ${e.message || e}`);
+    if (!trimmed || shuttingDown) return;
+    let msg;
+    try {
+      msg = JSON.parse(trimmed);
+    } catch (e) {
+      writeStdioMessage(rpcError(null, -32700, 'parse error: ' + e.message));
+      return;
+    }
+    if (Array.isArray(msg)) {
+      writeStdioMessage(rpcError(null, -32600, 'batching not supported'));
+      return;
+    }
+    if (!msg || typeof msg !== 'object') {
+      writeStdioMessage(rpcError(null, -32600, 'invalid request'));
+      return;
+    }
+    const kind = classifyStdioMessage(msg);
+    log(`stdio rpc ${msg.method || '(response)'} client=${clientKey}`);
+
+    if (kind === 'response') return; // we never send server→client requests
+    if (kind === 'invalid') {
+      log(`WARN: ignored id-less ${msg.method} (requests need an id)`);
+      return;
+    }
+    if ((kind === 'ping' || kind === 'request') && inflight.has(requestKey(msg.id))) {
+      // JSON-RPC ids must be unique while in flight. Keep tracking (and the
+      // cancel target) on the original; answer with id null so the client
+      // cannot mistake this error for the original request's response.
+      log(`WARN: rejected duplicate in-flight request id ${msg.id}`);
+      writeStdioMessage(rpcError(null, -32600, `duplicate in-flight request id ${JSON.stringify(msg.id)}`));
+      return;
+    }
+    if (kind === 'ping') {
+      writeStdioMessage(rpcResult(msg.id, {}));
+      return;
+    }
+    if (kind === 'cancel') {
+      const key = requestKey(msg.params?.requestId);
+      const entry = key && inflight.get(key);
+      if (entry) entry.controller.abort(new Error(`cancelled: ${msg.params?.reason || 'client request'}`));
+      return;
+    }
+
+    const controller = new AbortController();
+    const key = kind === 'request' ? requestKey(msg.id) : null;
+    // A request cancelled while waiting for initialize or a free slot never
+    // starts (mutations would otherwise run detached from that cancel).
+    const startRequest = () => (controller.signal.aborted
+      ? Promise.resolve()
+      : runRequest(msg, controller));
+    let promise;
+    if (msg.method === 'initialize') {
+      promise = initGate.then(startRequest);
+      initGate = promise.catch(() => {});
+    } else if (kind === 'request') {
+      const stopProgress = startProgress(msg, controller);
+      promise = initGate.then(() => limiter.run(startRequest, controller.signal)).catch((e) => {
+        if (controller.signal.aborted) return undefined;
+        if (e instanceof StdioBusyError) return writeStdioMessage(rpcError(msg.id, -32000, e.message));
+        throw e;
+      }).finally(stopProgress);
+    } else {
+      promise = initGate.then(startRequest);
+    }
+    const settled = promise.catch((e) => log(`stdio chain ERROR ${e?.message || e}`));
+    const entryKey = key || `notification:${Math.random()}`;
+    inflight.set(entryKey, { controller, promise: settled });
+    settled.finally(() => {
+      if (inflight.get(entryKey)?.promise === settled) inflight.delete(entryKey);
     });
   });
 
   rl.on('close', () => shutdown('stdin-eof'));
   process.stdin.on('end', () => shutdown('stdin-end'));
-  process.on('SIGINT', () => shutdown('SIGINT'));
-  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => onSignal('SIGINT'));
+  process.on('SIGTERM', () => onSignal('SIGTERM'));
 
   log(`orca-bridge v${VERSION} stdio mode (protocol ${PROTOCOL_TARGET})`);
-  log(`orca binary: ${orcaBinary()} | auth=ORCA_BRIDGE_TOKEN (env)`);
+  log(`orca binary: ${orcaBinary()} (${ORCA_BINARY.source}) | auth=ORCA_BRIDGE_TOKEN (env)`);
+  log(`store signer: ${STORE_SIGNER_RESOLUTION.mode}${storeSigner ? '' : ' (unavailable)'}`);
+  log(`stdio concurrency: ${concurrency.maxActive} active, ${concurrency.maxQueued} queued`);
+  log(`toolsets: [${TOOLSET_GATE.enabledList.join(',')}] source=${TOOLSET_GATE.source}` +
+    (TOOLSET_GATE.readOnly ? ' read-only' : ''));
   logStateOwnershipWarnings();
 }
 
