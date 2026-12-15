@@ -24,6 +24,22 @@
     shorten/shrink the built-in limits).
   - `health` reports `orcaBinarySource`.
 
+### Fixed (fourth review)
+
+- `release` with a dispatch id and a terminal handle of two different workers is refused (`dispatch_handle_mismatch`) before anything runs; it no longer closes worker B and records worker A as released. A dispatch-only release closes the dispatch's own bound tab. A `retained` answer with no tab to close is reported as `worker_retained_no_handle` instead of success.
+- Releasing one isolated worker no longer purges the shared worker credentials while another isolated worker is not released yet (any status, including `question`), in this bridge or, per the durable ownership store, in another bridge process. If that store cannot be read, shared credentials are kept and only the released dispatch's capability is removed.
+- A handle-only release is persisted against the dispatch bound to that tab. Release reports `ownership_durable:false` unless that specific dispatch reached the durable store as released.
+- An await on one run no longer moves its liveness counters onto, or writes its run id into, another run's dispatch. A dispatch's `runId`, `taskId` and `terminalHandle` cannot be changed once set.
+- Ownership writes: a conflict verified against the durable store is followed even when writing another row fails, a successful write no longer drops a newer queued version of the same dispatch (a release queued meanwhile), and a locally refused bind is reported as not durable.
+- A cancelled await or check no longer rebinds the coordinator (`run-use`) or retries after `consumer_fenced` or a stale ack. A request cancelled before its mailbox read starts no read at all.
+- Shutdown waits for every cancelled mailbox read still running, not just the newest one per mailbox; at most 8 cancelled reads may run at once (`mailbox_busy` after that).
+- A cancel that arrives while the response is still being written to stdout keeps the batch for the next call instead of retiring it.
+- If the old unscoped Keychain counter cannot be carried over at startup, the affected store is neither loaded nor written by that process (it was only logged). A scoped counter that is lower than the old floor is raised to it.
+- `worktree:"current"` places a new coordinator tab by that worktree selector instead of looking it up as a repository.
+- A replayed batch whose ack call could not launch the orca CLI reports `ack_result.ok:false` with the error; the CLI-not-found result now carries `ok:false`.
+- The replay stash byte budget counts UTF-8 bytes.
+- `npm test` (and so `prepack`) runs the tests with an allowlisted environment and a temporary `HOME`: no `ORCA_*` or `HINDSIGHT_*` variable, including `ORCA_BRIDGE_STORE_SIGNER`, reaches a test or the bridges it starts, so tests cannot use the developer's Keychain or signer.
+
 ### Fixed (live check against Orca 1.4.308)
 
 - `dispatch` into a new worktree failed with "no agent terminal handle after

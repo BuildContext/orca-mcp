@@ -105,6 +105,7 @@ import {
   resolveStdioConcurrency,
   createConcurrencyLimiter,
   StdioBusyError,
+  responseDelivered,
 } from './lib/stdio-session.mjs';
 import {
   buildCoordinatorGuide,
@@ -134,6 +135,7 @@ import {
   STRUCTURED_OUTPUT_ACTIONS,
   createAuditLog,
   createDispatchRegistry,
+  rowsForAwaitRun,
   listMcpResources,
   readMcpResource,
   resolveOrcaAction,
@@ -162,8 +164,11 @@ import {
   createMemorySeqStore,
   storeIdFor,
   inferStoreId,
+  adoptLegacySeqFloors,
 } from './lib/store-signer.mjs';
-import { executeReleaseWorker } from './lib/release-worker.mjs';
+import { executeReleaseWorker, liveIsolatedSiblings } from './lib/release-worker.mjs';
+import { ackOutcomeOf, ackFailed } from './lib/ack-outcome.mjs';
+import { createOwnershipPersister } from './lib/ownership-persist.mjs';
 import {
   resolveWorkerIsolationConfig,
   planIsolatedAgentPlacement,
@@ -549,13 +554,14 @@ if (!storeSigner) {
  */
 async function loadPersistedPins() {
   try {
-    if (!storeSigner) {
+    const signer = signerFor(SENDER_PIN_STORE);
+    if (!signer) {
       if (fs.existsSync(SENDER_PIN_STORE)) {
         console.error('WARN: sender pins rejected: store signer unavailable');
       }
       return 0;
     }
-    const res = await readSignedJsonFile(SENDER_PIN_STORE, storeSigner);
+    const res = await readSignedJsonFile(SENDER_PIN_STORE, signer);
     if (!res.ok) {
       if (res.reason === SIGNED_STORE_MISSING) return 0;
       console.error(
@@ -591,7 +597,8 @@ async function loadPersistedPins() {
 
 async function persistSenderPin(clientKey, { handle, title, source } = {}) {
   if (!clientKey || !handle) return;
-  if (!storeSigner) {
+  const signer = signerFor(SENDER_PIN_STORE);
+  if (!signer) {
     console.error('WARN: cannot persist sender pin: store signer unavailable');
     return;
   }
@@ -604,7 +611,7 @@ async function persistSenderPin(clientKey, { handle, title, source } = {}) {
     at: new Date().toISOString(),
   };
   try {
-    const res = await updateSignedJsonFile(SENDER_PIN_STORE, storeSigner, (existing) => {
+    const res = await updateSignedJsonFile(SENDER_PIN_STORE, signer, (existing) => {
       // Called only for a verified or absent store: an unreadable one is
       // left untouched by updateSignedJsonFile instead of being replaced.
       const all = existing.ok && existing.payload && typeof existing.payload === 'object' && !Array.isArray(existing.payload)
@@ -642,79 +649,27 @@ const dispatchRegistry = createDispatchRegistry();
 const OWNERSHIP_STORE = path.join(AUDIT_DIR, 'dispatch-ownership.json');
 
 /**
- * Rows this process bound or released that are not durable yet (a failed or
- * skipped write). Retried with the next ownership write, so a dispatch whose
- * first write failed does not silently drop out of the durable store when a
- * later dispatch writes successfully.
- * @type {Map<string, object>}
- */
-const pendingOwnershipRows = new Map();
-
-/**
  * Persist the rows this process just changed (a new binding, or an
- * owner-checked release), plus any earlier rows that failed to persist. Only
- * those rows are merged into the latest verified durable state, under the
- * store lock; durable rows always win (see mergeOwnershipBindings).
- *
- * After a conflict the live registry adopts the durable row, so this process
- * never keeps acting on a binding the durable store gives to someone else.
- *
- * @returns {Promise<{ ok: boolean, reason?: string, error?: string, conflicts: string[], durable: string[] }>}
+ * owner-checked release), plus any earlier rows that failed to persist. Queue
+ * and conflict rules live in lib/ownership-persist.mjs; durable rows always win
+ * (see mergeOwnershipBindings), and after a conflict the live registry adopts
+ * the durable row.
  */
-async function persistOwnershipBindings(changedRows) {
-  for (const row of changedRows || []) {
-    if (row?.dispatchId) pendingOwnershipRows.set(String(row.dispatchId), { ...row });
-  }
-  const rows = [...pendingOwnershipRows.values()];
-  if (!rows.length) return { ok: true, conflicts: [], durable: [] };
-  if (!storeSigner) {
-    console.error('WARN: cannot persist dispatch ownership: store signer unavailable');
-    return { ok: false, reason: 'signer-unavailable', conflicts: [], durable: [] };
-  }
-  try {
+const ownershipPersister = createOwnershipPersister({
+  signerAvailable: () => Boolean(signerFor(OWNERSHIP_STORE)),
+  merge: mergeOwnershipBindings,
+  reconcile: (id, row) => reconcileOwnershipConflict(id, row),
+  update: async (mutate) => {
     if (!fs.existsSync(AUDIT_DIR)) {
       fs.mkdirSync(AUDIT_DIR, { recursive: true, mode: 0o700 });
     }
-    let merge = null;
-    const res = await updateSignedJsonFile(OWNERSHIP_STORE, storeSigner, (existing) => {
-      // updateSignedJsonFile only calls this for a verified or absent store.
-      merge = mergeOwnershipBindings(existing.ok ? existing.payload : null, rows);
-      if (!merge.added.length && !merge.updated.length) return undefined; // nothing new to write
-      return { version: 1, updatedAt: new Date().toISOString(), bindings: merge.bindings };
-    });
-    if (!res.ok) {
-      console.error(
-        `WARN: cannot persist dispatch ownership (${res.reason}${res.error ? `: ${res.error}` : ''})` +
-          (res.untouched ? '; store left untouched' : '') +
-          `; ${rows.length} row(s) kept for retry`,
-      );
-      return { ...res, conflicts: [], durable: [] };
-    }
-    const durable = merge ? [...merge.added, ...merge.updated, ...merge.unchanged] : [];
-    for (const id of durable) pendingOwnershipRows.delete(id);
-    const conflicts = merge ? merge.conflicts : [];
-    for (const id of conflicts) {
-      pendingOwnershipRows.delete(id);
-      reconcileOwnershipConflict(id, merge.conflictRows[id]);
-    }
-    if (conflicts.length) {
-      console.error(
-        `WARN: dispatch ownership not persisted for ${conflicts.join(', ')}: ` +
-          'the durable store binds that dispatch to a different owner or terminal; ' +
-          'this process now follows the durable binding',
-      );
-    }
-    if (res.write && res.write.chownError) {
-      console.error(
-        `WARN: ownership store owner not restored (${res.write.chownError}); ` +
-          `chown it back to the service user or release-after-restart will fail closed`,
-      );
-    }
-    return { ...res, conflicts, durable };
-  } catch (e) {
-    console.error(`WARN: cannot persist dispatch ownership: ${e.message}; ${rows.length} row(s) kept for retry`);
-    return { ok: false, reason: 'error', error: e.message, conflicts: [], durable: [] };
-  }
+    return updateSignedJsonFile(OWNERSHIP_STORE, signerFor(OWNERSHIP_STORE), mutate);
+  },
+});
+
+/** @returns {Promise<{ ok: boolean, reason?: string, error?: string, conflicts: string[], durable: string[] }>} */
+function persistOwnershipBindings(changedRows) {
+  return ownershipPersister.persist(changedRows);
 }
 
 /** Live registry and ownership sets follow the durable row after a conflict. */
@@ -751,13 +706,14 @@ function reconcileOwnershipConflict(dispatchId, durableRow) {
  */
 async function loadPersistedOwnership() {
   try {
-    if (!storeSigner) {
+    const signer = signerFor(OWNERSHIP_STORE);
+    if (!signer) {
       if (fs.existsSync(OWNERSHIP_STORE)) {
         console.error('WARN: dispatch ownership rejected: store signer unavailable');
       }
       return 0;
     }
-    const res = await readSignedJsonFile(OWNERSHIP_STORE, storeSigner);
+    const res = await readSignedJsonFile(OWNERSHIP_STORE, signer);
     if (!res.ok) {
       if (res.reason === SIGNED_STORE_MISSING) return 0;
       console.error(
@@ -852,7 +808,8 @@ async function bindOwnedDispatch({
     ...extra,
   });
   if (!bound.ok) {
-    return bound;
+    // Refused locally: nothing reached the durable store either.
+    return { ...bound, durable: false, conflict: false };
   }
   registerOwnedDispatch({
     runId,
@@ -885,23 +842,20 @@ async function persistReleaseTransition(dispatchId) {
  * after upgrading a checkout that already used the Keychain signer, carry the
  * old unscoped floor over to the bridge's own live stores (only these two
  * paths, never a --home backup) so an older correctly signed copy cannot be
- * accepted as fresh. A no-op once the scoped counter exists.
+ * accepted as fresh. A store whose floor could not be carried over is blocked
+ * for this process: not loaded, not written (fail closed).
  */
-function adoptLegacySeqFloors() {
-  if (!storeSigner || typeof storeSigner.adoptLegacySeqFloor !== 'function') return;
-  for (const file of [SENDER_PIN_STORE, OWNERSHIP_STORE]) {
-    try {
-      if (storeSigner.adoptLegacySeqFloor(storeIdFor(file, storeSigner), inferStoreId(file))) {
-        log(`store counter for ${path.basename(file)} carried over from the unscoped counter`);
-      }
-    } catch (e) {
-      console.error(`WARN: could not carry over the store counter for ${path.basename(file)}: ${e?.message || e}`);
-    }
-  }
+const legacyFloorBlocked = adoptLegacySeqFloors(storeSigner, [SENDER_PIN_STORE, OWNERSHIP_STORE], {
+  log,
+  warn: (m) => console.error(m),
+});
+
+/** The store signer, unless this store is blocked; null means fail closed. */
+function signerFor(file) {
+  return legacyFloorBlocked.has(file) ? null : storeSigner;
 }
 
 // Top-level await is valid in this ESM module; hydrate before accepting traffic.
-adoptLegacySeqFloors();
 await loadPersistedPins();
 const _ownershipHydrated = await loadPersistedOwnership();
 if (_ownershipHydrated > 0) {
@@ -1099,6 +1053,7 @@ function describeRun(run, wantJson) {
     timedOut: run.timedOut,
   };
   if (run.spawnError === 'ENOENT') {
+    out.ok = false; // never read a launch failure as success
     out.error = `orca CLI not found (binary: ${orcaBinary()})`;
     return out;
   }
@@ -1413,9 +1368,10 @@ async function resolveSenderTerminal(opts = {}) {
 
 /** Adopt the durable pin for clientKey if another process wrote a newer one. */
 async function reloadPersistedPin(clientKey) {
-  if (!storeSigner) return;
+  const signer = signerFor(SENDER_PIN_STORE);
+  if (!signer) return;
   try {
-    const res = await readSignedJsonFile(SENDER_PIN_STORE, storeSigner);
+    const res = await readSignedJsonFile(SENDER_PIN_STORE, signer);
     if (!res.ok) return;
     const v = res.payload && typeof res.payload === 'object' ? res.payload[clientKey] : null;
     if (!v || typeof v.handle !== 'string' || !v.handle) return;
@@ -1446,20 +1402,20 @@ function requestCancelledError() {
  */
 const senderRepoHints = new Map();
 
-function noteSenderRepoHint(clientKey, repo) {
+function noteSenderRepoHint(clientKey, repo, kind = 'repo') {
   const r = String(repo || '').trim();
-  if (r) senderRepoHints.set(clientKey, r);
+  if (r) senderRepoHints.set(clientKey, { selector: r, kind });
 }
 
 /** Worktree selector for a new coordinator tab, or null (with the reason). */
 async function coordinatorPlacement(clientKey) {
-  const hintRepo = senderRepoHints.get(clientKey) || '';
+  const hint = senderRepoHints.get(clientKey) || { selector: '', kind: 'repo' };
   let repos = [];
-  if (!DEFAULT_REPO && hintNeedsRepoList(hintRepo)) {
+  if (!DEFAULT_REPO && hintNeedsRepoList(hint.selector, hint.kind)) {
     const rl = await runJson(['repo', 'list', '--json'], { timeoutMs: 20_000, injectSender: false });
     repos = envOk(rl) ? (rl.envelope?.result?.repos || []) : [];
   }
-  return coordinatorWorktreeSelector({ defaultRepo: DEFAULT_REPO, hintRepo, repos });
+  return coordinatorWorktreeSelector({ defaultRepo: DEFAULT_REPO, hintRepo: hint.selector, hintKind: hint.kind, repos });
 }
 
 async function resolveSenderTerminalUnshared({ force = false, create = true } = {}) {
@@ -1899,7 +1855,7 @@ async function dispatchWorker(args = {}) {
   const runIdProvided = args.run_id != null && String(args.run_id).trim() !== '';
   let runId = runIdProvided ? String(args.run_id).trim() : '';
   // A coordinator tab this dispatch has to create goes into this repo.
-  noteSenderRepoHint(currentClientKey(), repo);
+  noteSenderRepoHint(currentClientKey(), repo, worktree === 'current' ? 'worktree' : 'repo');
 
   const steps = [];
 
@@ -2503,11 +2459,15 @@ async function awaitDispatch(args = {}) {
     ack,
   });
   ack = bindPlan.ack;
+  // A caller that cancelled before its read started gets nothing started:
+  // no run-use (it would move the binding), no consuming read.
+  if (currentCallerCancelled()) throw requestCancelledError();
   if (!bindPlan.runUse) {
     runUseSkipped = true;
   } else {
     await bindRun();
   }
+  if (currentCallerCancelled()) throw requestCancelledError();
 
   function buildCheckArgv(ackId) {
     const argv = ['orchestration', 'check', '--run', runId, '--json'];
@@ -2527,9 +2487,16 @@ async function awaitDispatch(args = {}) {
     );
   let staleInfo = ack ? staleFromDescribed(described, ack) : null;
 
+  // A cancelled caller's read finishes (its batch is stashed by the caller
+  // side), but it never rebinds or retries: by now the coordinator may have
+  // moved to another run, and run-use for this one would fence that.
+  const callerGone = currentCallerCancelled();
+  if (callerGone && (fence || (staleInfo && ack))) {
+    log(`await for ${runId}: caller cancelled; not rebinding or retrying (${fence ? 'consumer_fenced' : 'stale ack'})`);
+  }
   // Stale in-memory bind (stolen by another client, or process disagreed with runtime):
   // rebind once; drop ack if any.
-  if (fence) {
+  if (fence && !callerGone) {
     const ok = await bindRun();
     if (ack) {
       ackDropped = {
@@ -2547,7 +2514,7 @@ async function awaitDispatch(args = {}) {
         String(env.error?.message || env.error?.code || ''),
       );
     staleInfo = null;
-  } else if (staleInfo && ack) {
+  } else if (staleInfo && ack && !callerGone) {
     const staleAction = decideStaleAckAction({
       ackId: ack,
       staleHint: staleInfo.hint,
@@ -2660,9 +2627,8 @@ async function awaitDispatch(args = {}) {
 
   // --- NAS-240: liveness from dispatch registry + optional terminal activity ---
   const ck = currentClientKey();
-  const ownedEntries = dispatchRegistry
-    .list({ clientKey: ck })
-    .filter((d) => d.runId === runId || (d.dispatchId && owned.has(String(d.dispatchId))));
+  // Only this run's rows: liveness and counters never move onto another run's worker.
+  const ownedEntries = rowsForAwaitRun(dispatchRegistry.list({ clientKey: ck }), runId, owned);
   // Prefer entries still running / recently updated for this run.
   let primaryEntry =
     ownedEntries.find((d) => d.status === 'running') ||
@@ -2859,6 +2825,15 @@ async function releaseWorker(args = {}) {
       if (next?.status === 'released') releasedIds.add(String(next.dispatchId));
       return next;
     },
+    // Isolated workers other bridge processes may still run (durable store).
+    durableLiveIsolated: async (dispatchId) => {
+      const signer = signerFor(OWNERSHIP_STORE);
+      if (!signer) return { known: false, ids: [] };
+      const res = await readSignedJsonFile(OWNERSHIP_STORE, signer, { readOnly: true });
+      if (!res.ok) return res.reason === SIGNED_STORE_MISSING ? { known: true, ids: [] } : { known: false, ids: [] };
+      const rows = Array.isArray(res.payload?.bindings) ? res.payload.bindings : [];
+      return { known: true, ids: liveIsolatedSiblings(dispatchId, rows) };
+    },
     purgeWorkerCreds: async (opts = {}) => {
       const did = opts.dispatchId != null ? String(opts.dispatchId).trim() : '';
       const out = { ok: true, cap: null, creds: null };
@@ -2890,7 +2865,13 @@ async function releaseWorker(args = {}) {
   // running (which would also skip shared-credential cleanup later).
   for (const id of releasedIds) {
     const persisted = await persistReleaseTransition(id);
-    if (persisted && persisted.ok === false && result && typeof result === 'object') {
+    if (!persisted || !result || typeof result !== 'object') continue;
+    // The file transaction can succeed while THIS release did not land (a
+    // conflicting durable row was kept): confirm the specific row.
+    if (persisted.conflicts?.includes(id)) {
+      result.ownership_durable = false;
+      result.ownership_warning = 'released here, but the durable store binds this dispatch differently; a restarted bridge may still list it';
+    } else if (!(persisted.ok === true && persisted.durable?.includes(id))) {
       result.ownership_durable = false;
       result.ownership_warning = 'released, but the release is not durable yet (retried on the next ownership write)';
     }
@@ -3239,16 +3220,6 @@ function settleClaimOnResponse(key, id, op) {
   if (!tracked) mailboxRedelivery.retire(key, id);
 }
 
-/** Ack outcome of a live call, attached to a replayed batch. */
-function ackOutcomeOf(fresh) {
-  if (!fresh || typeof fresh !== 'object') return undefined;
-  return {
-    ok: fresh.ok !== false,
-    ...(fresh.ack_dropped ? { ack_dropped: fresh.ack_dropped } : {}),
-    ...(fresh.error_detail ? { error_detail: fresh.error_detail } : {}),
-    ...(fresh.error && typeof fresh.error === 'object' ? { error: fresh.error } : {}),
-  };
-}
 
 /** Mailbox key from what the call will actually poll (resolved sender, run, types). */
 async function resolveMailboxKey(op, clientKey, a) {
@@ -3281,6 +3252,8 @@ async function resolveMailboxKey(op, clientKey, a) {
  * the next call never queues behind the rest of a dead caller's window.
  */
 const inflightConsumers = createInflightConsumers();
+/** Cancelled mailbox reads allowed to keep running at once (outside the stdio limiter). */
+const MAX_DETACHED_CONSUMERS = 8;
 
 /** The wait window a mailbox call asks for, clamped like await/check do. */
 function mailboxWindowMs(a) {
@@ -3297,7 +3270,7 @@ async function mailboxCallWithRedelivery(op, a, clientKey, signal) {
   // A cancelled call on this same mailbox may still be polling Orca. Join it
   // (within our own window): a batch it gets is stashed and handed to us
   // below. Running a second consumer beside it would only race it.
-  const running = key ? inflightConsumers.get(key) : null;
+  const running = key ? inflightConsumers.joinable(key) : null;
   if (running) {
     const windowMs = mailboxWindowMs(a);
     const outcome = await waitSettledWithin(running, windowMs, signal);
@@ -3313,8 +3286,10 @@ async function mailboxCallWithRedelivery(op, a, clientKey, signal) {
   if (key && mailboxRedelivery.has(key)) {
     let fresh = null;
     if (hasAck) {
-      fresh = await runDetachedFromCancel(() => callToolUnlocked(op, a));
-      if (fresh?.ok === false && !hasMailboxDelivery(fresh)) return fresh; // ack rejected: say so
+      // A batch is ready to hand back: apply the ack without waiting for
+      // another one (no --wait), whatever window the call asked for.
+      fresh = await runDetachedFromCancel(() => callToolUnlocked(op, { ...a, waitMs: 0 }));
+      if (ackFailed(fresh) && !hasMailboxDelivery(fresh)) return fresh; // ack rejected: say so
       if (hasMailboxDelivery(fresh)) mailboxRedelivery.put(key, fresh);
     }
     if (signal?.aborted) throw requestCancelledError(); // leave it stashed
@@ -3340,13 +3315,27 @@ async function mailboxCallWithRedelivery(op, a, clientKey, signal) {
     mailboxRedelivery.put(key, result);
     log(`kept a ${op} batch whose caller cancelled, for re-delivery (${key})`);
   };
+  // Cancelled during sender discovery or the join: nothing started, nothing
+  // consumed. Checked right before the read so no started read goes untracked.
+  if (signal?.aborted) throw requestCancelledError();
+  // Cancelled reads keep running outside the stdio limiter; bound them.
+  if (inflightConsumers.detachedCount >= MAX_DETACHED_CONSUMERS) {
+    return {
+      ok: false,
+      error: { code: 'mailbox_busy', message: `${inflightConsumers.detachedCount} cancelled mailbox reads are still finishing` },
+      next: { action: op, detail: `Re-call ${op} in a few seconds; earlier cancelled reads keep their batches for it.` },
+    };
+  }
   const work = (async () => {
     const result = await runDetachedFromCancel(() => callToolUnlocked(op, callArgs));
     if (signal?.aborted) stashForCancelledCaller(result);
     return result;
   })();
-  if (key && signal && !signal.aborted) {
-    const onAbort = () => { inflightConsumers.track(key, work); };
+  // Every started consumer is tracked until it settles (shutdown drains all
+  // of them); a cancelled one becomes joinable for the next identical call.
+  const tracked = inflightConsumers.start(key || `${op}|${clientKey}|unkeyed`, work);
+  if (signal) {
+    const onAbort = () => tracked.detach();
     signal.addEventListener('abort', onAbort, { once: true });
     work.then(() => signal.removeEventListener('abort', onAbort), () => signal.removeEventListener('abort', onAbort));
   }
@@ -3367,7 +3356,15 @@ async function mailboxCallWithRedelivery(op, a, clientKey, signal) {
 function runDetachedFromCancel(fn) {
   const store = requestContext.getStore();
   if (!store?.signal) return fn();
-  return requestContext.run({ ...store, signal: undefined }, fn);
+  // The work is no longer killed by the caller's cancel, but it can still ask
+  // whether that caller went away (currentCallerCancelled) before starting
+  // anything new, such as a rebind or a retry.
+  return requestContext.run({ ...store, signal: undefined, callerSignal: store.signal }, fn);
+}
+
+/** True inside detached work whose caller has since cancelled. */
+function currentCallerCancelled() {
+  return requestContext.getStore()?.callerSignal?.aborted === true;
 }
 
 async function callToolUnlocked(op, a) {
@@ -3430,6 +3427,7 @@ async function callToolUnlocked(op, a) {
       const rid = String(a.runId);
       const sender = await resolveSenderTerminal();
       const bindPlan = planAwaitBindAndAck({ bound: isRunBound(rid, sender.handle), ack });
+      if (currentCallerCancelled()) throw requestCancelledError();
       if (bindPlan.runUse) {
         const useRes = await runJson(
           ['orchestration', 'run-use', '--id', rid, '--json'],
@@ -3452,10 +3450,11 @@ async function callToolUnlocked(op, a) {
         },
       };
     }
+    if (currentCallerCancelled()) throw requestCancelledError();
     let run = await runOrca(argv, { timeoutMs: waitMs + 30_000 });
     let described = describeRun(run, true);
     let staleInfo = ack ? staleFromDescribed(described, ack) : null;
-    if (staleInfo && ack) {
+    if (staleInfo && ack && !currentCallerCancelled()) {
       // Drop bad ack (often messages[].id) and retry once without it.
       ackDropped = {
         deliveryId: ack,
@@ -4395,7 +4394,12 @@ function startStdioServer() {
       if (handled.sessionId) sessionId = handled.sessionId;
       // MCP: after notifications/cancelled the receiver SHOULD NOT respond.
       if (controller.signal.aborted) return settle(false);
-      if (handled.response != null) return writeStdioMessage(handled.response).then(settle);
+      // Delivered = written AND not cancelled meanwhile: a client that sent
+      // notifications/cancelled during a pending write discards the line, so
+      // the batch stays queued for its next call.
+      if (handled.response != null) {
+        return writeStdioMessage(handled.response).then((ok) => settle(responseDelivered(ok, controller.signal)));
+      }
       return settle(false);
     }, (e) => {
       if (controller.signal.aborted) {
