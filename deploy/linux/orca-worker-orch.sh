@@ -16,10 +16,15 @@ find_cap_file() {
     printf '%s\n' "${ORCA_WORKER_CAP_FILE}"
     return 0
   fi
-  local home="${HOME:-/home/orca-worker}"
-  if [[ -r "${home}/.orca-worker/current-cap.json" ]]; then
-    printf '%s\n' "${home}/.orca-worker/current-cap.json"
-    return 0
+  # This worker's own capability, found through its task (no shared default).
+  local tid="${ORCA_WORKER_TASK_ID:-}"
+  if [[ -n "${tid}" && "${tid}" =~ ^[A-Za-z0-9._:-]{1,128}$ && -r "/run/orca-mcp/worker-caps/by-task/${tid}" ]]; then
+    local tdid
+    tdid="$(tr -d '[:space:]' < "/run/orca-mcp/worker-caps/by-task/${tid}")"
+    if [[ "${tdid}" =~ ^[A-Za-z0-9._:-]{1,128}$ && -r "/run/orca-mcp/worker-caps/${tdid}.json" ]]; then
+      printf '%s\n' "/run/orca-mcp/worker-caps/${tdid}.json"
+      return 0
+    fi
   fi
   local prev="" a
   for a in "$@"; do
@@ -93,7 +98,8 @@ Commands:
   orchestration send|ask|check …
   worker_done|ask|heartbeat|escalation|check
 
-Reads /run/orca-mcp/worker-caps/<dispatchId>.json (or ~/.orca-worker/current-cap.json)
+Reads this worker's own /run/orca-mcp/worker-caps/<dispatchId>.json (ORCA_WORKER_CAP_FILE,
+ORCA_WORKER_TASK_ID, or --dispatch-id / --task-id)
 and POSTs to the bridge /worker/orch endpoint. Capability is never printed.
 EOF
   exit 0

@@ -435,7 +435,7 @@ Full trust boundaries, threats and non-goals: [`docs/threat-model.md`](./docs/th
 
 ## Known issues
 
-Open issues are tracked in the [CHANGELOG](./CHANGELOG.md), under **Unreleased → Known issues**. They include the unserialized seed helper and the single host-wide `~/.orca-worker/current-cap.json` (both unchanged since 0.3.4). The [threat model](./docs/threat-model.md) lists what is deliberately not mitigated.
+Open issues are tracked in the [CHANGELOG](./CHANGELOG.md), under **Unreleased → Known issues**. The [threat model](./docs/threat-model.md) lists what is deliberately not mitigated.
 
 ---
 
