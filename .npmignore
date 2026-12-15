@@ -5,6 +5,8 @@
 # Tests
 **/*.test.mjs
 *.test.mjs
+deploy/**/test_*.py
+**/__pycache__/
 coverage
 .nyc_output
 

@@ -1,0 +1,18 @@
+#!/usr/bin/python3 -IS
+"""Worker launcher (runs as orca-worker, uid 994).
+
+The only command the bridge account may run as the worker account
+(orca-mcp-workers.sudoers). Exact argv:
+
+  orca-worker-exec --gen <G> --launch-id <L> -- omp|grok
+
+It execs the agent only if launch L is committed in the current generation
+and its capability is published; it builds a fresh environment and uses a
+fixed table of agent binaries. See docs/design/seed-helper.md §1.3.
+"""
+import sys
+
+sys.path.insert(0, "/usr/local/lib/orca-mcp")
+import orca_seed  # noqa: E402
+
+sys.exit(orca_seed.main(["launch"] + sys.argv[1:]))

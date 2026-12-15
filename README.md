@@ -428,14 +428,14 @@ Read the [Security warning](#security-warning) first. In short:
 - **Surface.** All toolsets are on by default. Restrict them with `ORCA_BRIDGE_TOOLSETS` / `--read-only`. `cli` accepts only allowlisted argv forms.
 - **Multi-coordinator.** Each OAuth client gets its own sender pin and mailbox partition. `release` refuses coordinator handles and dispatch/handle pairs it can't prove belong together.
 - **Signed state (opt-in).** Pin and ownership stores can be HMAC-signed (Keychain on macOS, signer socket on Linux). This only defends against tampering by another uid; see the threat model.
-- **Worker credentials (Linux worker isolation).** When a `release` ends by closing the worker's tab, it requests removal of that dispatch's capability file. A token the worker already read stays valid until it expires. Shared worker credentials are not removed on release; an operator removes them with the seed helper's `purge`, with no workers running. Leftovers from earlier failed installs may also need operator cleanup. If the tab close fails, release returns `ok: false` and records `release_failed`, so retry closing the tab.
+- **Worker credentials (Linux worker isolation, protocol 3).** Every isolated dispatch has its own launch identity; `release` revokes it before any teardown, and a revoked capability is refused by the launcher, the worker-side resolver and the relay even if the worker kept a copy. The shared provider credential on the worker account is not removed on release; an operator removes it with the seed helper's `purge`, which refuses while any launch is committed. See [docs/design/seed-helper.md](./docs/design/seed-helper.md).
 - **Audit.** Tool calls are appended to a redacted NDJSON log under `ORCA_BRIDGE_AUDIT_DIR` or `~/.orca-bridge/`. It is for forensics, not access control.
 
 Full trust boundaries, threats and non-goals: [`docs/threat-model.md`](./docs/threat-model.md). Report vulnerabilities privately: [`SECURITY.md`](./SECURITY.md).
 
 ## Known issues
 
-Open issues are tracked in the [CHANGELOG](./CHANGELOG.md), under **Unreleased → Known issues**. They include the unserialized seed helper and the single host-wide `~/.orca-worker/current-cap.json` (both unchanged since 0.3.4). The [threat model](./docs/threat-model.md) lists what is deliberately not mitigated.
+Open issues are tracked in the [CHANGELOG](./CHANGELOG.md), under **Unreleased → Known issues**. They include the operator-only removal of the shared worker credential. The [threat model](./docs/threat-model.md) lists what is deliberately not mitigated.
 
 ---
 

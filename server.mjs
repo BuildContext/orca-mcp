@@ -83,7 +83,7 @@ import {
   raceAbort,
   waitSettledWithin,
 } from './lib/redelivery.mjs';
-import { withFileLock } from './lib/file-lock.mjs';
+import { withFileLock, withFileLockSync } from './lib/file-lock.mjs';
 import { resolveOrcaBinary, buildChildPath } from './lib/host-paths.mjs';
 import { resolveAwaitWindow, resolveMaxOutputChars } from './lib/limits.mjs';
 import {
@@ -166,12 +166,27 @@ import {
   inferStoreId,
   adoptLegacySeqFloors,
 } from './lib/store-signer.mjs';
-import { executeReleaseWorker } from './lib/release-worker.mjs';
+import {
+  executeReleaseWorker,
+  preflightCloseHandle,
+  extractCloseCode,
+  isAlreadyGoneClose,
+} from './lib/release-worker.mjs';
+import { createIsolatedLauncher } from './lib/isolated-launch.mjs';
+import {
+  awaitLivenessFromViews,
+  isLiveLifecycleRow,
+  briefAckInstruction,
+  briefAckMatches,
+  parseBriefAck,
+} from './lib/launch-lifecycle.mjs';
 import { ackOutcomeOf, ackFailed } from './lib/ack-outcome.mjs';
 import { createOwnershipPersister } from './lib/ownership-persist.mjs';
 import {
   resolveWorkerIsolationConfig,
   planIsolatedAgentPlacement,
+  isolatedDispatchPreflight,
+  shouldWrapAgentLaunch,
   buildIsolatedTerminalCreateArgv,
   mintWorkerCapability,
   verifyWorkerCapability,
@@ -179,10 +194,11 @@ import {
   workerIsolationHealth,
 } from './lib/worker-isolation.mjs';
 import {
-  capStagePath,
-  capPurgeMarkerPath,
   capFilePath,
-  serializeWorkerCapFile,
+  newLaunchId,
+  isSafeCapId,
+  sha256Hex,
+  launchAdmitted,
   SEED_HELPER,
   DEFAULT_BRIDGE_ORIGIN,
 } from './lib/worker-cap-file.mjs';
@@ -769,6 +785,11 @@ async function loadPersistedOwnership() {
         ...(b.workerCapabilityMinted === true || b.workerCapabilityMinted === false
           ? { workerCapabilityMinted: b.workerCapabilityMinted }
           : {}),
+        ...(b.launchId ? { launchId: String(b.launchId) } : {}),
+        ...(b.launchGen ? { launchGen: String(b.launchGen) } : {}),
+        ...(b.briefNonceDigest ? { briefNonceDigest: String(b.briefNonceDigest) } : {}),
+        ...(b.lifecycle ? { lifecycle: b.lifecycle } : {}),
+        ...(b.stop && typeof b.stop === 'object' ? { stop: b.stop } : {}),
       });
       if (!bound.ok) continue;
       registerOwnedDispatch({
@@ -842,6 +863,8 @@ async function bindOwnedDispatch({
     ...bound,
     durable: persisted.ok === true && persisted.durable.includes(id),
     conflict,
+    // The merged durable row as the signed-store transaction accepted it.
+    durableRow: persisted.merged?.[id] || null,
   };
 }
 
@@ -872,11 +895,49 @@ function signerFor(file) {
   return legacyFloorBlocked.has(file) ? null : storeSigner;
 }
 
+/** Protocol-3 helper conversations (design §§4–6). */
+const isolatedLauncher = createIsolatedLauncher({ runSeed: sudoSeedWorkerCreds });
+
 // Top-level await is valid in this ESM module; hydrate before accepting traffic.
 await loadPersistedPins();
 const _ownershipHydrated = await loadPersistedOwnership();
 if (_ownershipHydrated > 0) {
   console.error(`orca-bridge: restored ${_ownershipHydrated} durable dispatch ownership binding(s)`);
+}
+
+/**
+ * Reconcile protocol-3 rows with helper state (design §5 "Launch view"). The
+ * only write is provisioning/running -> release_pending, and only on a terminal
+ * helper decision or a confirmed generation change, never on `none`.
+ * @returns {Promise<Map<string, string>>} dispatchId -> view
+ */
+async function reconcileLaunchViews(rows) {
+  const views = new Map();
+  const toPersist = [];
+  for (const row of rows) {
+    if (!row || !row.launchGen || !row.launchId) continue;
+    const v = isolatedLauncher.view(row);
+    views.set(String(row.dispatchId), v.view);
+    if (v.persist) {
+      const next = dispatchRegistry.upsert(row.dispatchId, { lifecycle: v.persist });
+      if (next) toPersist.push(String(row.dispatchId));
+    }
+  }
+  if (toPersist.length) {
+    const changed = dispatchRegistry.listOwnershipBindings().filter((b) => toPersist.includes(b.dispatchId));
+    try {
+      await persistOwnershipBindings(changed);
+    } catch { /* retried with the next ownership write */ }
+  }
+  return views;
+}
+
+if (_ownershipHydrated > 0) {
+  try {
+    await reconcileLaunchViews(dispatchRegistry.listOwnershipBindings());
+  } catch (e) {
+    console.error('WARN: launch reconciliation failed:', e.message);
+  }
 }
 
 /** Marker so we do not double-append the worker_done contract to specs. */
@@ -1694,7 +1755,16 @@ function looksWorking(snap) {
  * There is no `--submit` flag. A shell target submits on the first `--enter`;
  * a Grok TUI draft buffer needs a following empty-text `--enter` (see below).
  */
-async function ensureInjectLanded({ handle, taskId, dispatchId, spec, agent, workerCapability = null }) {
+async function ensureInjectLanded({ handle, taskId, dispatchId, spec, agent, workerCapability = null, gate = null, launchId = null, briefAck = null }) {
+  // Isolated dispatch: ONE gate read decides each send (design §5 step 7):
+  // exact provisioning -> send, exact running (brief-ack recorded) -> skip,
+  // anything else -> stop.
+  const decide = async () => {
+    if (typeof gate !== 'function') return { send: true };
+    const g = await gate();
+    if (!g || !g.ok) return { stop: g?.reason || 'gate_failed' };
+    return g.row && g.row.lifecycle === 'running' ? { skip: true } : { send: true };
+  };
   const settleMs = Number(process.env.ORCA_BRIDGE_INJECT_SETTLE_MS || 10_000);
   const probes = [];
   await sleep(Math.min(Math.max(settleMs, 3_000), 25_000));
@@ -1707,7 +1777,7 @@ async function ensureInjectLanded({ handle, taskId, dispatchId, spec, agent, wor
 
   // Still idle — send recovery prompt (spec + ids + worker_done contract)
   const capLine = workerCapability
-    ? `Worker capability file is at /run/orca-mcp/worker-caps/<dispatchId>.json (uid 994, 0600). Use orca orchestration send as documented.\n`
+    ? `Worker capability file is at /run/orca-mcp/worker-caps/${launchId || '<launchId>'}.json (uid 994, 0600). Use orca orchestration send as documented.\n`
     : '';
   const recovery =
     `${spec}\n\n` +
@@ -1722,7 +1792,8 @@ async function ensureInjectLanded({ handle, taskId, dispatchId, spec, agent, wor
     `--task-id ${taskId}` +
     (dispatchId ? ` --dispatch-id ${dispatchId}` : '') +
     ` --outcome succeeded --json\n` +
-    `On failure use --outcome failed. Do not close the terminal.`;
+    `On failure use --outcome failed. Do not close the terminal.` +
+    (briefAck ? `\n${briefAck}` : '');
 
   // Wait for idle readiness before send
   const idleWait = await runJson(
@@ -1730,16 +1801,19 @@ async function ensureInjectLanded({ handle, taskId, dispatchId, spec, agent, wor
     { timeoutMs: 45_000 },
   );
 
+  let d = await decide();
+  if (d.skip) return { recovered: false, landed: true, probes, alreadyDelivered: true };
+  if (d.stop) return { recovered: false, landed: false, probes, gateFailed: d.stop };
   const sendRes = await runJson(
     buildTerminalSendArgv({ handle, text: recovery, enter: true }),
     { timeoutMs: 30_000 },
   );
-  // Shell target submits on the first --enter. A Grok TUI draft buffer
-  // needs the second empty-text --enter to leave compose (verified live
-  // 2026-08-15: --text <payload> --enter left the brief sitting in the
-  // box; only a subsequent bare CR submitted it). The second send is
-  // harmless when redundant (plain bash already submitted on the first).
+  // Grok TUI draft buffer needs a second empty --enter (verified live
+  // 2026-08-15); harmless when the first already submitted.
   await sleep(800);
+  d = await decide();
+  if (d.skip) return { recovered: true, landed: true, probes, alreadyDelivered: true };
+  if (d.stop) return { recovered: true, landed: false, probes, gateFailed: d.stop };
   const enterRes = await runJson(
     buildTerminalSendArgv({ handle, text: '', enter: true }),
     { timeoutMs: 15_000 },
@@ -1764,8 +1838,25 @@ async function ensureInjectLanded({ handle, taskId, dispatchId, spec, agent, wor
   };
 }
 
+/**
+ * The HTTP listen port, resolved once with the server's own precedence
+ * (--port, then PORT, then 8787): the listener and the worker relay address
+ * always agree (the installer reads the unit the same way).
+ */
+function resolveListenPort(argv = process.argv, env = process.env) {
+  const i = argv.indexOf('--port');
+  return i > -1 ? Number(argv[i + 1]) : Number(env.PORT || 8787);
+}
+const LISTEN_PORT = resolveListenPort();
+/** The port the HTTP listener actually bound (set once listening; port 0 = ephemeral). */
+let BOUND_PORT = null;
+
 function workerBridgeOrigin() {
-  const port = Number(process.env.ORCA_BRIDGE_PORT || process.env.PORT || 8787);
+  // HTTP mode: this process is the relay, at the port it actually bound.
+  // stdio mode: the relay is the separate HTTP bridge (ORCA_BRIDGE_PORT, PORT, 8787).
+  const port = STDIO_MODE
+    ? Number(process.env.ORCA_BRIDGE_PORT || process.env.PORT || 8787)
+    : (BOUND_PORT || LISTEN_PORT);
   if (Number.isInteger(port) && port > 0 && port < 65536) {
     return `http://127.0.0.1:${port}`;
   }
@@ -1776,69 +1867,699 @@ async function sudoSeedWorkerCreds() {
   await execFile('sudo', ['-n', SEED_HELPER, 'seed']);
 }
 
-async function writeAtomic0600(dest, body) {
-  await fs.promises.mkdir(path.dirname(dest), { recursive: true, mode: 0o700 });
-  const tmp = `${dest}.tmp.${process.pid}`;
-  await fs.promises.writeFile(tmp, body, { mode: 0o600, flag: 'w' });
-  await fs.promises.chmod(tmp, 0o600);
-  await fs.promises.rename(tmp, dest);
+
+/**
+ * Provisional launches by worker terminal handle (design §5 step 2): kept
+ * apart from the ownership sets, so conflict adoption never drops them.
+ * @type {Map<string, { gen: string, launchId: string, clientKey: string }>}
+ */
+const provisionalLaunches = new Map();
+
+/**
+ * Completed handle-only releases of provisional launches, per client: the
+ * launch identity is dropped on success, so a retry after a lost reply is
+ * answered from here instead of "not owned" (design §10).
+ * @type {Map<string, { at: number, result: object }>}
+ */
+const completedProvisionalReleases = new Map();
+const COMPLETED_PROVISIONAL_TTL_MS = 24 * 3600 * 1000;
+const COMPLETED_PROVISIONAL_MAX = 256;
+
+function provisionalReleaseKey(clientKey, handle) {
+  return `${clientKey}\u0000${handle}`;
+}
+
+const PROVISIONAL_RELEASES_FILE = path.join(AUDIT_DIR, 'provisional-releases.json');
+
+/** Shared with other bridge processes and restarts (bridge-owned, 0600). */
+function loadProvisionalReleases() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(PROVISIONAL_RELEASES_FILE, 'utf8'));
+    for (const [k, v] of Object.entries(raw || {})) {
+      if (v && Number.isFinite(v.at) && v.result && typeof v.result === 'object' && !completedProvisionalReleases.has(k)) {
+        completedProvisionalReleases.set(k, { at: v.at, result: v.result });
+      }
+    }
+  } catch { /* missing or unreadable: nothing remembered */ }
 }
 
 /**
- * Mint HMAC capability, write a 997-owned staging file, then invoke the
- * existing `seed` sudoers verb so root materializes 994:994 0600 files.
- * workerCapabilityEnv() is the field map — this is what makes that helper live.
+ * Read, prune, merge and write in one transaction under the repo's
+ * holder-aware lock (lib/file-lock.mjs: reclaimed only when its holder is
+ * provably dead, never by age). Returns false when the record was not saved.
  */
-async function mintAndInstallWorkerCap({ dispatchId, taskId, handle }) {
-  const capability = mintWorkerCapability({
-    dispatchId,
-    taskId,
-    terminalHandle: handle,
-    clientKey: currentClientKey(),
-  }, WORKER_ISOLATION.hmacSecret);
-  const envBlock = workerCapabilityEnv({
-    capability,
-    bridgeOrigin: workerBridgeOrigin(),
+function rememberProvisionalRelease(clientKey, handle, result) {
+  try {
+    fs.mkdirSync(AUDIT_DIR, { recursive: true, mode: 0o700 });
+    return withFileLockSync(`${PROVISIONAL_RELEASES_FILE}.lock`, () => {
+      // A fresh snapshot of the file itself: only a missing file is empty; any
+      // other read or parse error fails the save (never erase others' answers).
+      let saved = {};
+      try {
+        saved = JSON.parse(fs.readFileSync(PROVISIONAL_RELEASES_FILE, 'utf8'));
+      } catch (e) {
+        if (e?.code !== 'ENOENT') throw e;
+      }
+      if (!saved || typeof saved !== 'object' || Array.isArray(saved)) throw new Error('provisional release record is not an object');
+      const now = Date.now();
+      const entries = Object.entries(saved).filter(([, v]) =>
+        v && Number.isFinite(v.at) && now - v.at <= COMPLETED_PROVISIONAL_TTL_MS && v.result && typeof v.result === 'object');
+      const key = provisionalReleaseKey(clientKey, handle);
+      const kept = entries.filter(([k]) => k !== key).slice(-(COMPLETED_PROVISIONAL_MAX - 1));
+      kept.push([key, { at: now, result }]);
+      const tmp = `${PROVISIONAL_RELEASES_FILE}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+      const fd = fs.openSync(tmp, 'wx', 0o600);
+      try {
+        fs.writeFileSync(fd, JSON.stringify(Object.fromEntries(kept)));
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+      fs.renameSync(tmp, PROVISIONAL_RELEASES_FILE);
+      const dfd = fs.openSync(AUDIT_DIR, 'r');
+      try { fs.fsyncSync(dfd); } finally { fs.closeSync(dfd); }
+      completedProvisionalReleases.clear();
+      for (const [k, v] of kept) completedProvisionalReleases.set(k, v);
+      return true;
+    });
+  } catch (e) {
+    console.error(`WARN: provisional release record not saved (${e?.code || e?.message || e})`);
+    return false;
+  }
+}
+
+function completedProvisionalRelease(clientKey, handle) {
+  loadProvisionalReleases();
+  const v = completedProvisionalReleases.get(provisionalReleaseKey(clientKey, handle));
+  if (!v || Date.now() - v.at > COMPLETED_PROVISIONAL_TTL_MS) return null;
+  return v.result;
+}
+
+function provisionalLaunchFor(handle, clientKey = currentClientKey()) {
+  const p = handle ? provisionalLaunches.get(String(handle)) : null;
+  return p && p.clientKey === clientKey ? p : null;
+}
+
+function provisionalHandlesFor(clientKey = currentClientKey()) {
+  const out = [];
+  for (const [h, p] of provisionalLaunches) if (p.clientKey === clientKey) out.push(h);
+  return out;
+}
+
+/**
+ * Written by deploy/linux/install-worker-uid.sh at the protocol-3 cutover;
+ * only an operator removes it (to run deliberately without isolation).
+ */
+const UPGRADE_MARKER = '/var/lib/orca-mcp/isolation-required';
+
+/** True on a Linux host whose installer recorded a protocol-3 cutover. */
+function hostRequiresIsolation() {
+  if (process.platform !== 'linux') return false;
+  try {
+    fs.lstatSync(UPGRADE_MARKER);
+    return true;
+  } catch (e) {
+    return e?.code !== 'ENOENT'; // only a confirmed absence allows it
+  }
+}
+
+function readBootId() {
+  try {
+    return fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Pre-effect admission for an isolated dispatch (design §1.1): nothing is
+ * created unless this passes. Pins generation G for the whole dispatch.
+ */
+async function isolatedDispatchAdmission(agent) {
+  const plannedMode = shouldWrapAgentLaunch(agent, WORKER_ISOLATION) ? 'isolated-command' : 'legacy-agent';
+  let wrapperStat = null;
+  try {
+    const st = fs.lstatSync(WORKER_ISOLATION.launchWrapper);
+    wrapperStat = { uid: st.uid, mode: st.mode, isFile: st.isFile() };
+  } catch {
+    wrapperStat = null;
+  }
+  const base = { agent, cfg: WORKER_ISOLATION, plannedMode, wrapperStat };
+  const fixed = isolatedDispatchPreflight({ ...base, staticOnly: true });
+  if (!fixed.ok) return fixed;
+  try {
+    await sudoSeedWorkerCreds();
+  } catch {
+    /* not a decision: current.json decides */
+  }
+  const current = isolatedLauncher.currentGeneration();
+  const res = isolatedDispatchPreflight({ ...base, current, bootId: readBootId() });
+  if (!res.ok) return res;
+  return { ok: true, gen: current.gen };
+}
+
+/** The live ownership row of D is still exactly this launch's binding. */
+function isolatedBindingIntact(dispatchId, { handle, clientKey, gen, launchId }) {
+  const row = dispatchRegistry.get?.(dispatchId) ??
+    dispatchRegistry.listOwnershipBindings().find((b) => b.dispatchId === dispatchId);
+  return Boolean(row &&
+    row.clientKey === clientKey &&
+    String(row.terminalHandle || '') === String(handle) &&
+    String(row.launchId || '') === launchId &&
+    String(row.launchGen || '') === gen);
+}
+
+/**
+ * All verified durable ownership rows by dispatch id; null when the store is
+ * unreadable or unverifiable (a missing store is an empty map).
+ * @returns {Promise<Map<string, object>|null>}
+ */
+async function readDurableOwnershipRows() {
+  const signer = signerFor(OWNERSHIP_STORE);
+  if (!signer) return null;
+  try {
+    const res = await readSignedJsonFile(OWNERSHIP_STORE, signer);
+    if (!res.ok) return res.reason === SIGNED_STORE_MISSING ? new Map() : null;
+    const rows = Array.isArray(res.payload?.bindings) ? res.payload.bindings : (Array.isArray(res.payload) ? res.payload : []);
+    const out = new Map();
+    for (const b of rows) if (b && b.dispatchId != null) out.set(String(b.dispatchId), b);
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+/** The durable ownership row of D (signed store), or null. */
+async function readDurableOwnershipRow(dispatchId) {
+  const rows = await readDurableOwnershipRows();
+  return rows ? rows.get(String(dispatchId)) || null : null;
+}
+
+/** Launch-identity fields that must all match for a durable row to be this launch. */
+function sameLaunchIdentity(row, { clientKey, handle, taskId, gen, launchId }) {
+  return Boolean(row &&
+    row.clientKey === clientKey &&
+    String(row.terminalHandle || '') === String(handle) &&
+    String(row.taskId || '') === String(taskId) &&
+    String(row.launchGen || '') === String(gen) &&
+    String(row.launchId || '') === String(launchId));
+}
+
+/**
+ * The durable row of D checked against the launch this bridge holds (design
+ * §5 gate). state: ok | missing | mismatch | lifecycle | unknown. Only ok
+ * permits a send or a success reply; unknown (store unreadable) never does.
+ */
+async function durableLaunchBinding(dispatchId, expect, lifecycles = ['provisioning', 'running']) {
+  const rows = await readDurableOwnershipRows();
+  if (!rows) return { state: 'unknown', row: null };
+  const row = rows.get(String(dispatchId)) || null;
+  if (!row) return { state: 'missing', row: null };
+  if (!sameLaunchIdentity(row, expect)) return { state: 'mismatch', row };
+  if (!lifecycles.includes(row.lifecycle)) return { state: 'lifecycle', row };
+  return { state: 'ok', row };
+}
+
+/** Identity of a durable row, in durableLaunchBinding's terms. */
+function launchIdentityOf(row) {
+  return { clientKey: row.clientKey, handle: row.terminalHandle, taskId: row.taskId, gen: row.launchGen, launchId: row.launchId };
+}
+
+/**
+ * A brief-ack arrived for D (design §5 step 8): move a committed,
+ * provisioning launch to running, through the durable store. Works in any
+ * bridge process (the relay may not be the dispatching bridge). The local
+ * registry follows only after the durable row reads back as running.
+ * @returns {Promise<{ matched: boolean, retry?: boolean, reason?: string, lifecycle?: string }>}
+ *   matched: the ack carries this launch's nonce; retry: it did, but running
+ *   could not be recorded (the caller answers retryable, not success).
+ */
+/** The signed claims name exactly this durable binding (launch, client, tab, task, dispatch). */
+function claimsMatchRow(claims, row, id) {
+  const same = (a, b) => a != null && b != null && String(a) === String(b);
+  return Boolean(row) && same(claims.launchId, row.launchId) && same(claims.gen, row.launchGen) &&
+    same(claims.clientKey, row.clientKey) && same(claims.terminalHandle, row.terminalHandle) &&
+    same(claims.taskId, row.taskId) && same(claims.dispatchId, id);
+}
+
+/**
+ * Before a relayed brief-ack is forwarded to the mailbox: the binding must be
+ * verified exactly, or the ack is never forwarded (so no other reader can
+ * take a rejected ack as delivery evidence).
+ * @returns {Promise<{ forward: boolean, status?: number, error?: string }>}
+ */
+async function briefAckPrecheck(claims, body) {
+  if (parseBriefAck(body) == null) return { forward: true }; // not an ack: an ordinary heartbeat
+  const rows = await readDurableOwnershipRows();
+  if (!rows) return { forward: false, status: 503, error: 'brief_ack_not_recorded' };
+  const id = String(claims.dispatchId || '');
+  const row = rows.get(id);
+  if (!row || !claimsMatchRow(claims, row, id)) return { forward: false, status: 503, error: 'brief_ack_not_recorded' };
+  if (typeof row.briefNonceDigest !== 'string' || !/^[0-9a-f]{64}$/.test(row.briefNonceDigest)) {
+    return { forward: false, status: 503, error: 'brief_ack_not_recorded' };
+  }
+  if (!briefAckMatches(body, row.briefNonceDigest, sha256Hex)) return { forward: false, status: 409, error: 'brief_ack_mismatch' };
+  return { forward: true };
+}
+
+async function confirmBriefDelivery(dispatchId, body, claims = null) {
+  const id = String(dispatchId || '');
+  if (!id) return { matched: false };
+  const rows = await readDurableOwnershipRows();
+  if (!rows) {
+    // Unverifiable store: whether the nonce matches is unknown too, so only a
+    // well-formed ack is answered as retryable.
+    return parseBriefAck(body) ? { matched: true, retry: true, reason: 'store_unavailable' } : { matched: false };
+  }
+  const row = rows.get(id);
+  const wellFormed = parseBriefAck(body) != null;
+  // From the relay (claims of an admitted launch): a well-formed ack whose
+  // binding cannot be verified is retryable, never an ordinary heartbeat.
+  if (!row || !row.launchGen || !row.launchId || !row.clientKey) {
+    return claims && wellFormed ? { matched: true, retry: true, reason: 'binding_missing' } : { matched: false };
+  }
+  if (claims) {
+    // The signed claims must name exactly this durable binding: launch,
+    // client, worker tab and task (dispatch id is the lookup key).
+    if (!claimsMatchRow(claims, row, id)) return wellFormed ? { matched: true, retry: true, reason: 'binding_other_launch' } : { matched: false };
+    if (wellFormed && (typeof row.briefNonceDigest !== 'string' || !/^[0-9a-f]{64}$/.test(row.briefNonceDigest))) {
+      return { matched: true, retry: true, reason: 'nonce_digest_unverifiable' };
+    }
+    // A well-formed ack for another nonce is not delivery evidence; it is
+    // never answered as success.
+    if (wellFormed && !briefAckMatches(body, row.briefNonceDigest, sha256Hex)) {
+      return { matched: true, mismatch: true, reason: 'nonce_mismatch' };
+    }
+  }
+  if (!briefAckMatches(body, row.briefNonceDigest, sha256Hex)) return { matched: false };
+  const identity = launchIdentityOf(row);
+  const syncLocal = () => {
+    const local = dispatchRegistry.get(id);
+    if (local && sameLaunchIdentity(local, identity) && local.lifecycle === 'provisioning') {
+      dispatchRegistry.upsert(id, { lifecycle: 'running' });
+    }
+  };
+  if (row.lifecycle === 'running') {
+    syncLocal();
+    return { matched: true, lifecycle: 'running' };
+  }
+  if (row.lifecycle !== 'provisioning') return { matched: true, ended: true, lifecycle: row.lifecycle };
+  const v = isolatedLauncher.view(row).view;
+  if (v === 'state_unknown') return { matched: true, retry: true, reason: 'helper_state_unknown' };
+  // Not committed (revoked, failed, expired): this launch can no longer run.
+  if (v !== 'possibly_started') return { matched: true, ended: true, lifecycle: row.lifecycle, view: v };
+  let persisted = null;
+  try {
+    persisted = await persistOwnershipBindings([{ ...row, lifecycle: 'running' }]);
+  } catch (e) {
+    persisted = { ok: false, error: String(e?.message || e) };
+  }
+  const after = await durableLaunchBinding(id, identity, ['running']);
+  if (after.state === 'lifecycle' && after.row && after.row.lifecycle !== 'provisioning') {
+    return { matched: true, ended: true, lifecycle: after.row.lifecycle };
+  }
+  if (after.state !== 'ok') {
+    return { matched: true, retry: true, reason: persisted?.ok ? `readback_${after.state}` : (persisted?.reason || persisted?.error || 'write_failed') };
+  }
+  syncLocal();
+  return { matched: true, lifecycle: 'running' };
+}
+
+/**
+ * Stop an isolated dispatch (design §5 "Stop"): revoke (G, L), close the tab
+ * independently, record the failure on a row this dispatch bound, and say
+ * exactly what is known.
+ */
+async function stopIsolatedDispatch({
+  stage, error, gen, launchId, handle, dispatchId = null, rowBound = false, sawCommitted = false,
+  runId, taskId, worktreePath = null, steps, extra = {},
+}) {
+  const clientKey = currentClientKey();
+  const revoke = await isolatedLauncher.revoke({ gen, launchId, sawCommitted });
+  steps.push({ step: 'worker-capability-revoke', ok: revoke.ok, outcome: revoke.outcome, cleanup: revoke.cleanup });
+
+  let close = { ok: false, code: 'no_handle' };
+  if (handle) {
+    const deps = {
+      dispatchRegistry, clientOwnership, senderCaches, coordinatorHandles,
+      ownedHandles: provisionalLaunchFor(handle, clientKey) ? [handle] : [],
+    };
+    const pre = preflightCloseHandle(handle, rowBound ? dispatchId : null, clientKey, deps);
+    if (!pre.ok) {
+      close = { ok: false, code: 'not_owned' };
+    } else {
+      const closeRes = await runJson(['terminal', 'close', '--terminal', handle, '--json'], { timeoutMs: 30_000 });
+      const code = extractCloseCode(closeRes);
+      const gone = isAlreadyGoneClose(code, closeRes);
+      close = { ok: Boolean(envOk(closeRes) || closeRes?.ok === true || gone), code: code || null, already_gone: gone };
+    }
+    steps.push({ step: 'worker-terminal-close', ...close });
+  }
+
+  const launchOutcome = revoke.launch_outcome;
+  // Record the failure only on the row this dispatch bound, and only while it
+  // is still exactly that binding (conflict adoption may have replaced it).
+  if (rowBound && dispatchId && isolatedBindingIntact(dispatchId, { handle, clientKey, gen, launchId })) {
+    dispatchRegistry.upsert(dispatchId, {
+      // Revoked and closed is a completed teardown; anything less needs a release.
+      lifecycle: revoke.ok && close.ok ? 'released' : 'failed',
+      stop: { launch_outcome: launchOutcome, revoked: revoke.ok, closed: close.ok },
+    });
+    const row = dispatchRegistry.listOwnershipBindings().find((b) => b.dispatchId === dispatchId);
+    if (row) {
+      try {
+        await persistOwnershipBindings([row]);
+      } catch { /* retried with the next ownership write */ }
+    }
+  }
+
+  // An abandoned bind may still have landed (an in-flight or ambiguous
+  // write). If the durable store holds exactly this launch's tuple, record the
+  // teardown on it; a different winner is never touched.
+  if (!rowBound && dispatchId) {
+    try {
+      const identity = { clientKey, handle, taskId, gen, launchId };
+      // Submitted unconditionally and decided inside the store transaction: a
+      // write of this bind still being signed is either already durable (and
+      // gets the teardown) or filtered as abandoned when it runs. Written only
+      // over the exact tuple of this launch, never creating or replacing a row.
+      const teardown = {
+        lifecycle: revoke.ok && close.ok ? 'released' : 'failed',
+        stop: { launch_outcome: launchOutcome, revoked: revoke.ok, closed: close.ok },
+      };
+      await ownershipPersister.updateExisting(
+        (cur) => ({ ...cur, ...teardown }),
+        (cur) => sameLaunchIdentity(cur, identity) && cur.lifecycle !== 'released',
+        dispatchId,
+      );
+      // The local copy of the abandoned bind follows: never live, never owned
+      // for release advice (the provisional handle stays for cleanup retries).
+      const local = dispatchRegistry.get(String(dispatchId));
+      if (local && sameLaunchIdentity(local, identity)) dispatchRegistry.upsert(String(dispatchId), teardown);
+    } catch { /* the launch view (revoked helper state) still shows release_pending */ }
+  }
+
+  let next;
+  if (launchOutcome === 'not_started' && close.ok) {
+    next = { action: 'safe_to_redispatch', detail: 'The worker never started and its terminal is closed. Dispatch again.' };
+  } else if (!revoke.ok || !close.ok) {
+    const selector = rowBound && dispatchId ? { dispatch_id: dispatchId } : (provisionalLaunchFor(handle, clientKey) ? { terminal_handle: handle } : null);
+    next = selector
+      ? {
+          action: 'release_to_retry_cleanup',
+          ...selector,
+          detail: `Cleanup is incomplete (revoke: ${revoke.outcome}, close: ${close.ok ? 'ok' : close.code}). ` +
+            `Call orca { action:"release", ${rowBound ? `dispatchId:"${dispatchId}"` : `terminalHandle:"${handle}"`} } to retry. ` +
+            (launchOutcome === 'possibly_started' ? 'The worker may have started. ' : '') + 'Do not dispatch this task again until cleanup succeeds.',
+        }
+      : {
+          action: 'manual_close',
+          terminal_handle: handle || null,
+          detail: 'Automated cleanup is unavailable (no binding for this launch survives). Close the worker terminal by hand.',
+        };
+  } else {
+    next = {
+      action: 'report',
+      detail: 'The capability is revoked and the terminal is closed, but the worker possibly started before that. ' +
+        'Check the task for partial effects before dispatching it again.',
+    };
+  }
+
+  return {
+    ok: false,
+    stage,
+    error,
+    run_id: runId,
+    task_id: taskId,
+    launch_id: launchId,
+    dispatch_id: dispatchId || null,
+    terminal_handle: handle || null,
+    worktree: worktreePath,
+    launch_outcome: launchOutcome,
+    revoke: { ok: revoke.ok, outcome: revoke.outcome, cleanup: revoke.cleanup ?? null },
+    close: { ok: close.ok, code: close.code ?? null },
+    orca_dispatch: dispatchId ? 'left_open' : 'none',
+    worker_isolation: workerIsolationHealth(WORKER_ISOLATION),
+    ...extra,
+    steps,
+    next,
+  };
+}
+
+/**
+ * Isolated dispatch after the worker tab exists (design §5 steps 3–8): bind,
+ * install the capability or stop, inject only through the gate, then mark the
+ * launch running. Every failure goes through stopIsolatedDispatch.
+ */
+async function dispatchIsolatedWorker({
+  launch, handle, runId, taskId, spec, agent, worktree, name, repo, worktreePath, worktreeId,
+  workerLaunchCommand, steps,
+}) {
+  const { gen, launchId, clientKey } = launch;
+  // The brief nonce: only in brief text sent below; the row keeps its digest.
+  const briefNonce = randomBytes(16).toString('hex');
+  let briefAck = '';
+  let dispatchId = null;
+  let rowBound = false;
+  let sawCommitted = false;
+  const stop = (stage, error, extra = {}) => stopIsolatedDispatch({
+    stage, error, gen, launchId, handle, dispatchId, rowBound, sawCommitted,
+    runId, taskId, worktreePath, steps, extra,
   });
-  const body = serializeWorkerCapFile({
-    capability: envBlock.ORCA_WORKER_CAPABILITY,
+
+  // 3) Orca dispatch, bound before the agent starts; the preamble is delivered later.
+  const dispRes = await runJson(
+    ['orchestration', 'dispatch', '--task', taskId, '--to', handle, '--return-preamble', '--json'],
+    { timeoutMs: 60_000 },
+  );
+  steps.push({ step: 'dispatch-bind', isolated: true, ...dispRes });
+  const dr = dispRes.envelope?.result || {};
+  dispatchId = envOk(dispRes) ? (pick(dr.dispatch, 'id') || pick(dr, 'dispatchId', 'dispatch_id') || null) : null;
+  const dispatchPreamble = pick(dr, 'preamble') || '';
+  if (!dispatchId) return stop('dispatch-bind', 'dispatch (pre-inject bind) failed');
+  if (!isSafeCapId(String(dispatchId)) || !isSafeCapId(String(taskId))) {
+    dispatchId = String(dispatchId);
+    return stop('dispatch-bind', 'dispatch or task id has an unsupported format');
+  }
+  dispatchId = String(dispatchId);
+  briefAck = briefAckInstruction(briefNonce, dispatchId);
+
+  // 4) Durable ownership bind carrying the launch identity; confirm the merged row.
+  const bind = await bindOwnedDispatch({
+    runId,
     dispatchId,
+    terminalHandle: handle,
     taskId,
+    status: 'running',
+    agent,
+    worktree: worktreePath || null,
+    name: name || null,
+    clientKey,
+    extra: {
+      workerIsolation: true,
+      workerCapabilityMinted: false,
+      lifecycle: 'provisioning',
+      launchId,
+      launchGen: gen,
+      briefNonceDigest: sha256Hex(briefNonce),
+    },
+  });
+  const durableRow = bind.durableRow;
+  const confirmed = Boolean(bind.ok && bind.created && !bind.conflict && durableRow &&
+    durableRow.clientKey === clientKey &&
+    String(durableRow.terminalHandle || '') === String(handle) &&
+    String(durableRow.taskId || '') === String(taskId) &&
+    String(durableRow.launchId || '') === launchId &&
+    String(durableRow.launchGen || '') === gen &&
+    durableRow.lifecycle === 'provisioning');
+  steps.push({ step: 'ownership-bind', ok: confirmed, created: bind.created ?? null, conflict: bind.conflict ?? null, durable: bind.durable ?? null });
+  if (!confirmed) {
+    // Never write to a row this bind did not create, and never let a queued
+    // copy of this abandoned bind reach the store later.
+    ownershipPersister.forget(dispatchId, (r) => String(r.launchId || '') === launchId && String(r.launchGen || '') === gen);
+    rowBound = false;
+    return stop('ownership-bind', bind.ok === false ? `ownership bind refused (${bind.reason || 'unknown'})` : 'durable ownership bind not confirmed');
+  }
+  rowBound = true;
+
+  // 5–6) Mint, install, read the outcome.
+  let capability;
+  try {
+    capability = mintWorkerCapability({
+      dispatchId, taskId, terminalHandle: handle, clientKey, gen, launchId,
+    }, WORKER_ISOLATION.hmacSecret);
+  } catch (e) {
+    return stop('worker-capability', `mint failed: ${String(e?.message || e)}`);
+  }
+  const envBlock = workerCapabilityEnv({ capability, bridgeOrigin: workerBridgeOrigin() });
+  const inst = await isolatedLauncher.install({
+    gen, launchId, dispatchId, taskId, capability,
     bridgeOrigin: envBlock.ORCA_WORKER_BRIDGE_ORIGIN,
     orchHelper: envBlock.ORCA_WORKER_ORCH_HELPER,
     terminalHandle: handle,
   });
-  const staging = capStagePath(dispatchId);
-  try {
-    await writeAtomic0600(staging, body);
-  } catch (e) {
-    // Staging dir is created by seed (root). First call may need dirs first.
-    await sudoSeedWorkerCreds();
-    await writeAtomic0600(staging, body);
+  steps.push({ step: 'worker-capability-install', ok: inst.ok, outcome: inst.outcome, detail: inst.receipt?.detail ?? inst.detail ?? null });
+  if (!inst.ok) return stop('worker-capability', `capability not installed (${inst.outcome})`, { install: { outcome: inst.outcome } });
+  sawCommitted = true;
+  dispatchRegistry.upsert(dispatchId, { workerCapabilityMinted: true });
+  // Durable provenance that the helper bound D to this launch (release by D
+  // relies on it). A failed write only means release closes the tab instead.
+  {
+    const mintedRow = dispatchRegistry.listOwnershipBindings().find((b) => b.dispatchId === dispatchId);
+    if (mintedRow) {
+      try {
+        await persistOwnershipBindings([mintedRow]);
+      } catch { /* retried with the next ownership write */ }
+    }
   }
-  await sudoSeedWorkerCreds();
+
+  const identity = { clientKey, handle, taskId, gen, launchId };
+  // Admitted by the helper, still this binding locally, and exactly this
+  // launch in the durable store. Unknown is a closed gate.
+  const gate = async () => {
+    const a = isolatedLauncher.admitted(gen, launchId);
+    if (!a.ok) return a;
+    if (!isolatedBindingIntact(dispatchId, { handle, clientKey, gen, launchId })) return { ok: false, reason: 'binding_changed' };
+    const d = await durableLaunchBinding(dispatchId, identity);
+    if (d.state !== 'ok') return { ok: false, reason: `durable_${d.state}`, row: d.row };
+    return { ok: true, row: d.row };
+  };
+
+  // Agent TUI up?
+  const waitRes = await runJson(
+    ['terminal', 'wait', '--terminal', handle, '--for', 'tui-idle', '--timeout-ms', '60000', '--json'],
+    { timeoutMs: 90_000 },
+  );
+  steps.push({ step: 'tui-idle', ...waitRes });
+  const tuiSnap = await terminalSnapshot(handle);
+  const tui = looksLikeAgentTui(tuiSnap);
+  steps.push({ step: 'agent-tui', ok: tui.ok, reason: tui.reason || null, title: tuiSnap.title || '' });
+  if (!tui.ok) return stop('agent-tui', `isolated agent TUI did not come up (${tui.reason || 'not_agent'})`, { agent_tui: tui });
+
+  // 7) Brief (preamble, or the spec when Orca returned none) + brief-ack
+  // line: gated before each of its two sends.
+  {
+    const briefText = `${dispatchPreamble || spec}\n\n${briefAck}`;
+    let g = await gate();
+    if (!g.ok) return stop('injection-gate', `injection gate closed (${g.reason})`);
+    if (g.row.lifecycle !== 'provisioning') return stop('injection-gate', `unexpected lifecycle before the brief (${g.row.lifecycle})`);
+    const preSend = await runJson(
+      buildTerminalSendArgv({ handle, text: briefText, enter: true }),
+      { timeoutMs: 30_000 },
+    );
+    // Same two-send rule as inject recovery (Grok TUI draft buffer).
+    await sleep(800);
+    g = await gate();
+    if (!g.ok) return stop('injection-gate', `injection gate closed (${g.reason})`);
+    // Already acknowledged: the brief was submitted, no extra Enter.
+    const preEnter = g.row.lifecycle === 'running' ? { ok: true, skipped: true } : await runJson(
+      buildTerminalSendArgv({ handle, text: '', enter: true }),
+      { timeoutMs: 15_000 },
+    );
+    steps.push({ step: 'dispatch-preamble-send', ok: envOk(preSend), enterOk: envOk(preEnter), preamble_len: dispatchPreamble.length });
+  }
+
+  let injectRecovery = { recovered: false, landed: true, probes: [], skipped: false };
+  if (process.env.ORCA_BRIDGE_INJECT_RECOVERY === '0') {
+    injectRecovery = { recovered: false, landed: null, probes: [], skipped: true };
+  } else {
+    try {
+      injectRecovery = await ensureInjectLanded({
+        handle, taskId, dispatchId, spec, agent, workerCapability: capability, gate, launchId, briefAck,
+      });
+      steps.push({ step: 'inject-liveness', recovered: injectRecovery.recovered, landed: injectRecovery.landed, gate: injectRecovery.gateFailed || null });
+    } catch (e) {
+      steps.push({ step: 'inject-liveness', error: String(e?.message || e) });
+      injectRecovery = { recovered: false, landed: false, probes: [], error: String(e?.message || e) };
+    }
+    if (injectRecovery.gateFailed) return stop('injection-gate', `injection gate closed (${injectRecovery.gateFailed})`);
+  }
+
+  // 8) Delivery evidence = a brief-ack with this launch's nonce, recorded by
+  // the relay (possibly another bridge process) in the durable store.
+  const ackDeadline = Date.now() + Number(process.env.ORCA_BRIDGE_BRIEF_ACK_WAIT_MS || 30_000);
+  let durable = await durableLaunchBinding(dispatchId, identity);
+  while (durable.state === 'ok' && durable.row.lifecycle === 'provisioning' && Date.now() < ackDeadline) {
+    await sleep(1_000);
+    durable = await durableLaunchBinding(dispatchId, identity);
+  }
+  steps.push({ step: 'brief-ack', ok: durable.state === 'ok' && durable.row.lifecycle === 'running', durable: durable.state, lifecycle: durable.row?.lifecycle || null });
+
+  // Both success replies are derived from the current launch and the exact
+  // durable binding; anything else (missing, changed, unreadable) stops.
+  const gFinal = await gate();
+  if (!gFinal.ok) return stop('injection-gate', `launch no longer admitted (${gFinal.reason})`);
+  const delivered = gFinal.row.lifecycle === 'running';
+  if (delivered) dispatchRegistry.upsert(dispatchId, { lifecycle: 'running' });
+
+  if (!delivered) {
+    return {
+      ok: true,
+      stage: 'started_unconfirmed',
+      run_id: runId,
+      task_id: taskId,
+      dispatch_id: dispatchId,
+      launch_id: launchId,
+      agent,
+      terminal_handle: handle,
+      worktree: worktreePath,
+      worktree_id: worktreeId,
+      client_key: clientKey,
+      launch_outcome: 'possibly_started',
+      worker_isolation: workerIsolationHealth(WORKER_ISOLATION),
+      worker_launch_command: workerLaunchCommand,
+      worker_capability_minted: true,
+      worker_capability_file: capFilePath(launchId),
+      steps,
+      next: {
+        action: 'inspect_terminal',
+        detail:
+          'The worker is admitted and the brief was sent, but the worker has not acknowledged it (brief-ack). ' +
+          'Look at the worker terminal: if the brief is sitting in the compose box, submit it there. ' +
+          'Do not dispatch again and do not resend the brief. Delivery stays unconfirmed until the brief-ack arrives; ' +
+          'release this dispatchId to stop the worker.',
+        run_id: runId,
+        dispatch_id: dispatchId,
+        terminal_handle: handle,
+      },
+    };
+  }
+
   return {
-    capability,
-    path: capFilePath(dispatchId),
-    meta: {
-      path: capFilePath(dispatchId),
-      staged: staging,
-      origin: envBlock.ORCA_WORKER_BRIDGE_ORIGIN,
-      helper: envBlock.ORCA_WORKER_ORCH_HELPER,
+    ok: true,
+    stage: 'ready',
+    run_id: runId,
+    task_id: taskId,
+    dispatch_id: dispatchId,
+    launch_id: launchId,
+    agent,
+    worktree_mode: worktree,
+    name: name || null,
+    repo: repo || null,
+    terminal_handle: handle,
+    worktree: worktreePath,
+    worktree_id: worktreeId,
+    injected: false,
+    inject_recovered: injectRecovery.recovered === true,
+    inject_landed: injectRecovery.landed,
+    client_key: clientKey,
+    worker_isolation: workerIsolationHealth(WORKER_ISOLATION),
+    worker_launch_command: workerLaunchCommand,
+    worker_capability_minted: true,
+    // The capability is a 994:994 0600 file; never echoed to coordinators.
+    worker_capability_len: capability.length,
+    worker_capability_file: capFilePath(launchId),
+    next: {
+      action: 'await',
+      detail:
+        `Poll: orca { action:"await", runId, waitMs:${AWAIT_WINDOW.maxMs} }. Empty/timeout = continue. ` +
+        'worker_done -> orca { action:"release", dispatchId, terminalHandle }. ' +
+        'Stuck TUI: terminal send --interrupt on the worker handle.',
+      run_id: runId,
+      dispatch_id: dispatchId,
+      terminal_handle: handle,
     },
   };
-}
-
-async function markWorkerCapPurge(dispatchId) {
-  if (!dispatchId) return;
-  const marker = capPurgeMarkerPath(dispatchId);
-  try {
-    await writeAtomic0600(marker, `${dispatchId}\n`);
-  } catch {
-    await sudoSeedWorkerCreds();
-    await writeAtomic0600(marker, `${dispatchId}\n`);
-  }
-  await sudoSeedWorkerCreds();
 }
 
 /**
@@ -1875,6 +2596,42 @@ async function dispatchWorker(args = {}) {
   const baseBranch = args.base_branch != null ? String(args.base_branch).trim() : '';
   const runIdProvided = args.run_id != null && String(args.run_id).trim() !== '';
   let runId = runIdProvided ? String(args.run_id).trim() : '';
+  // Worker isolation: admission before ANY effect (design §1.1). Pins the
+  // helper generation G and the launch id L for the whole dispatch.
+  let launch = null;
+  // A host cut over to protocol 3 never dispatches with isolation off: the
+  // bridge refuses on the environment it actually received (design §9).
+  if (!WORKER_ISOLATION.enabled && hostRequiresIsolation()) {
+    return {
+      ok: false,
+      stage: 'worker-isolation-preflight',
+      error: 'worker_isolation_required',
+      detail: `${UPGRADE_MARKER} exists (protocol-3 cutover), but this bridge runs with ORCA_BRIDGE_WORKER_ISOLATION off.`,
+      worker_isolation: workerIsolationHealth(WORKER_ISOLATION),
+      next: {
+        action: 'fix',
+        detail: 'Set the worker isolation environment in /etc/orca-mcp/env and restart the bridge. Nothing was created.',
+      },
+    };
+  }
+  if (WORKER_ISOLATION.enabled) {
+    const adm = await isolatedDispatchAdmission(agent);
+    if (!adm.ok) {
+      return {
+        ok: false,
+        stage: 'worker-isolation-preflight',
+        error: adm.code,
+        detail: adm.error,
+        worker_isolation: workerIsolationHealth(WORKER_ISOLATION),
+        next: {
+          action: 'fix',
+          detail: 'Worker isolation is on but this host cannot start an isolated worker. No run, task, worktree or terminal was created.',
+        },
+      };
+    }
+    launch = { gen: adm.gen, launchId: newLaunchId(), clientKey: currentClientKey() };
+  }
+
   // A coordinator tab this dispatch has to create goes into this repo.
   noteSenderRepoHint(currentClientKey(), repo, worktree === 'current' ? 'worktree' : 'repo');
 
@@ -1973,18 +2730,37 @@ async function dispatchWorker(args = {}) {
   let workerLaunchCommand = null;
   let launchKind = null;
 
-  const isolationPlan = planIsolatedAgentPlacement(
-    {
-      worktree,
-      agent,
-      name: name || autoName('ha'),
-      repo: repo || '',
-      setup,
-      baseBranch,
-      taskId,
-    },
-    WORKER_ISOLATION,
-  );
+  let isolationPlan;
+  try {
+    isolationPlan = planIsolatedAgentPlacement(
+      {
+        worktree,
+        agent,
+        name: name || autoName('ha'),
+        repo: repo || '',
+        setup,
+        baseBranch,
+        taskId,
+        gen: launch?.gen,
+        launchId: launch?.launchId,
+      },
+      WORKER_ISOLATION,
+    );
+  } catch (e) {
+    return { ok: false, stage: 'place-agent', run_id: runId, task_id: taskId, error: String(e?.message || e), steps };
+  }
+  // Isolation never falls through to the bridge-uid placement (design §1.1).
+  if (launch && isolationPlan.mode !== 'isolated-command') {
+    return {
+      ok: false,
+      stage: 'place-agent',
+      run_id: runId,
+      task_id: taskId,
+      error: 'worker_isolation_misconfigured',
+      worker_isolation: workerIsolationHealth(WORKER_ISOLATION),
+      steps,
+    };
+  }
 
   if (isolationPlan.mode === 'isolated-command') {
     workerLaunchCommand = isolationPlan.launchCommand;
@@ -2219,125 +2995,56 @@ async function dispatchWorker(args = {}) {
 
   const isolated = isolationPlan.mode === 'isolated-command';
 
-  // Isolated: bind dispatch BEFORE grok starts so we have a real dispatchId
-  // to name /run/orca-mcp/worker-caps/<dispatchId>.json. The wrapper is
-  // blocked on the by-task pointer until mintAndInstallWorkerCap returns.
-  // Legacy: wait for TUI, then dispatch --inject as before.
+  if (isolated) {
+    // Provisional ownership of the tab, from the moment it exists (design §5 step 2).
+    registerOwnedDispatch({ runId, terminalHandle: handle, taskId, clientKey: launch.clientKey });
+    provisionalLaunches.set(String(handle), { gen: launch.gen, launchId: launch.launchId, clientKey: launch.clientKey });
+    return dispatchIsolatedWorker({
+      launch, handle, runId, taskId, spec, agent, worktree, name, repo, worktreePath, worktreeId,
+      workerLaunchCommand, steps,
+    });
+  }
+
+  // Legacy: wait for TUI, then dispatch --inject.
   let waitRes = null;
   let dispRes;
-  if (isolated) {
-    dispRes = await runJson(
-      ['orchestration', 'dispatch', '--task', taskId, '--to', handle, '--return-preamble', '--json'],
-      { timeoutMs: 60_000 },
+  waitRes = await runJson(
+    ['terminal', 'wait', '--terminal', handle, '--for', 'tui-idle', '--timeout-ms', '60000', '--json'],
+    { timeoutMs: 90_000 },
+  );
+  steps.push({ step: 'tui-idle', ...waitRes });
+  dispRes = await runJson(
+    ['orchestration', 'dispatch', '--task', taskId, '--to', handle, '--inject', '--json'],
+    { timeoutMs: 60_000 },
+  );
+  steps.push({ step: 'dispatch-inject', ...dispRes });
+  // Runtime `--inject` types the brief into the compose box and has no
+  // Enter flag. Submit it with `terminal send --enter` (not `--submit`).
+  if (envOk(dispRes)) {
+    await sleep(800);
+    const injectEnter = await runJson(
+      buildTerminalSendArgv({ handle, enter: true }),
+      { timeoutMs: 15_000 },
     );
-    steps.push({ step: 'dispatch-bind', isolated: true, ...dispRes });
-  } else {
-    waitRes = await runJson(
-      ['terminal', 'wait', '--terminal', handle, '--for', 'tui-idle', '--timeout-ms', '60000', '--json'],
-      { timeoutMs: 90_000 },
-    );
-    steps.push({ step: 'tui-idle', ...waitRes });
-    dispRes = await runJson(
-      ['orchestration', 'dispatch', '--task', taskId, '--to', handle, '--inject', '--json'],
-      { timeoutMs: 60_000 },
-    );
-    steps.push({ step: 'dispatch-inject', ...dispRes });
-    // Runtime `--inject` types the brief into the compose box and has no
-    // Enter flag. Submit it with `terminal send --enter` (not `--submit`).
-    if (envOk(dispRes)) {
-      await sleep(800);
-      const injectEnter = await runJson(
-        buildTerminalSendArgv({ handle, enter: true }),
-        { timeoutMs: 15_000 },
-      );
-      steps.push({ step: 'dispatch-inject-enter', ok: envOk(injectEnter) });
-    }
+    steps.push({ step: 'dispatch-inject-enter', ok: envOk(injectEnter) });
   }
   if (!envOk(dispRes)) {
     return {
       ok: false,
-      stage: isolated ? 'dispatch-bind' : 'dispatch-inject',
+      stage: 'dispatch-inject',
       run_id: runId,
       task_id: taskId,
       terminal_handle: handle,
       worktree: worktreePath,
-      error: isolated ? 'dispatch (pre-inject bind) failed' : 'dispatch --inject failed',
+      error: 'dispatch --inject failed',
       steps,
     };
   }
 
   const dr = dispRes.envelope?.result || {};
   const dispatchId = pick(dr.dispatch, 'id') || pick(dr, 'dispatchId', 'dispatch_id');
-  const dispatchPreamble = pick(dr, 'preamble') || '';
-
-  // 6) Mint worker capability to a 994:994 0600 file (NAS-258).
-  // workerCapabilityEnv() is invoked inside mintAndInstallWorkerCap.
-  let workerCapability = null;
-  let workerCapFile = null;
-  if (WORKER_ISOLATION.enabled && WORKER_ISOLATION.hmacSecret && dispatchId && taskId) {
-    try {
-      const installed = await mintAndInstallWorkerCap({ dispatchId, taskId, handle });
-      workerCapability = installed.capability;
-      workerCapFile = installed.path;
-      steps.push({ step: 'worker-capability-file', ...installed.meta });
-    } catch (e) {
-      steps.push({ step: 'worker-capability-file', error: String(e?.message || e) });
-    }
-  }
-
-  if (isolated) {
-    waitRes = await runJson(
-      ['terminal', 'wait', '--terminal', handle, '--for', 'tui-idle', '--timeout-ms', '60000', '--json'],
-      { timeoutMs: 90_000 },
-    );
-    steps.push({ step: 'tui-idle', ...waitRes });
-    const tuiSnap = await terminalSnapshot(handle);
-    const tui = looksLikeAgentTui(tuiSnap);
-    steps.push({
-      step: 'agent-tui',
-      ok: tui.ok,
-      reason: tui.reason || null,
-      title: tuiSnap.title || '',
-    });
-    if (!tui.ok) {
-      return {
-        ok: false,
-        stage: 'agent-tui',
-        run_id: runId,
-        task_id: taskId,
-        dispatch_id: dispatchId || null,
-        terminal_handle: handle,
-        worktree: worktreePath,
-        error: `isolated agent TUI did not come up (${tui.reason || 'not_agent'})`,
-        agent_tui: tui,
-        worker_isolation: workerIsolationHealth(WORKER_ISOLATION),
-        steps,
-      };
-    }
-    // Runtime preamble carries --from + --dispatch-capability (dcap_).
-    // Isolated bind skipped --inject so the waiting wrapper never saw it;
-    // deliver it now that grok is up.
-    if (dispatchPreamble) {
-      const preSend = await runJson(
-        buildTerminalSendArgv({ handle, text: dispatchPreamble, enter: true }),
-        { timeoutMs: 30_000 },
-      );
-      // Same two-send rule as inject recovery: shell submits on the first
-      // --enter; a Grok TUI draft buffer needs the following empty --enter
-      // (verified live 2026-08-15). Harmless when the first already submitted.
-      await sleep(800);
-      const preEnter = await runJson(
-        buildTerminalSendArgv({ handle, text: '', enter: true }),
-        { timeoutMs: 15_000 },
-      );
-      steps.push({
-        step: 'dispatch-preamble-send',
-        ok: envOk(preSend),
-        enterOk: envOk(preEnter),
-        preamble_len: dispatchPreamble.length,
-      });
-    }
-  }
+  const workerCapability = null;
+  const workerCapFile = null;
 
   // Skip only if ORCA_BRIDGE_INJECT_RECOVERY=0
   let injectRecovery = { recovered: false, landed: true, probes: [], skipped: false };
@@ -2437,6 +3144,306 @@ async function dispatchWorker(args = {}) {
       dispatch_id: dispatchId || null,
       terminal_handle: handle,
     },
+  };
+}
+
+/**
+ * Import this client's verified bindings for the run that another bridge
+ * process created after this one started (design §5). Runs before the
+ * mailbox batch is partitioned, so a worker_done from such a launch is
+ * classified as owned in the same call. Returns the verified durable rows, or
+ * null when the store is unreadable (or not consulted: isolation off and no
+ * v3 row cached).
+ * @returns {Promise<Map<string, object>|null>}
+ */
+async function importDurableOwnership(ck, runId) {
+  const durableRows = await readDurableOwnershipRows();
+  if (!durableRows) return null;
+  // A local v3 binding another process won: the durable row decides first,
+  // so the loser never classifies the winner's messages as its own.
+  for (const id of [...ownershipFor(ck).dispatches]) {
+    const local = dispatchRegistry.get(id);
+    const dr = durableRows.get(String(id));
+    if (!local || !dr) continue;
+    const otherOwner = dr.clientKey !== ck;
+    const otherLaunch = (local.launchGen || dr.launchGen)
+      ? !sameLaunchIdentity(dr, launchIdentityOf(local))
+      // Legacy rows: a different run or tab is a different binding.
+      : (String(dr.runId || '') !== String(local.runId || '') ||
+        String(dr.terminalHandle || '') !== String(local.terminalHandle || ''));
+    // Legacy cache entries too: a stale local row never shadows the winner.
+    if (otherOwner || otherLaunch) reconcileOwnershipConflict(id, dr);
+  }
+  for (const dr of durableRows.values()) {
+    if (!dr || dr.clientKey !== ck || !dr.launchGen || !dr.launchId) continue;
+    if (String(dr.runId || '') !== String(runId)) continue;
+    const local = dispatchRegistry.get(String(dr.dispatchId));
+    if (local) {
+      // A local row of another client or launch (this client's own index
+      // never listed it): the durable winner still decides.
+      if (local.clientKey !== ck || !sameLaunchIdentity(dr, launchIdentityOf(local))) {
+        reconcileOwnershipConflict(String(dr.dispatchId), dr);
+      }
+      continue;
+    }
+    const bound = dispatchRegistry.bindOwner(String(dr.dispatchId), { ...dr, source: 'persisted' });
+    if (bound.ok) {
+      registerOwnedDispatch({ runId: dr.runId, dispatchId: String(dr.dispatchId), terminalHandle: dr.terminalHandle || null, taskId: dr.taskId || null, clientKey: ck });
+    }
+  }
+  return durableRows;
+}
+
+/**
+ * Launch state for an await of (client, run) (design §5): every v3 decision
+ * uses complete, identity-verified durable rows combined with current helper
+ * state. A v3 row whose durable copy is missing, belongs to another launch,
+ * or cannot be read is state_unknown. With isolation on, a run with no row at
+ * all has no live worker: nothing is inferred from counters or probes.
+ */
+/** Pre-v3 row: a failed release blocks until retried; a confirmed one is dead. */
+function legacyView(d) {
+  if (d.lifecycle === 'release_pending') return 'release_pending';
+  if (d.lifecycle === 'released' || d.status === 'released') return 'dead';
+  return isLiveLifecycleRow(d) ? 'legacy' : 'dead';
+}
+
+async function awaitLaunchState(ck, runId, owned, durableRows) {
+  const allOwnedEntries = rowsForAwaitRun(dispatchRegistry.list({ clientKey: ck }), runId, owned);
+  const v3Entries = allOwnedEntries.filter((d) => d.launchGen && d.launchId);
+  const unverified = new Set();
+  for (const d of v3Entries) {
+    const id = String(d.dispatchId);
+    const dr = durableRows ? durableRows.get(id) : null;
+    if (!dr || !sameLaunchIdentity(dr, launchIdentityOf(d))) {
+      unverified.add(id);
+      continue;
+    }
+    // Copy the teardown evidence with the lifecycle, never one without the other.
+    const next = dispatchRegistry.upsert(id, {
+      ...(dr.lifecycle ? { lifecycle: dr.lifecycle } : {}),
+      ...(dr.stop !== undefined ? { stop: dr.stop } : {}),
+    });
+    if (next) Object.assign(d, { lifecycle: next.lifecycle, stop: next.stop });
+  }
+  // Legacy rows: refresh the teardown evidence from a durable row of the same
+  // client and tab (another process may have released it).
+  for (const d of allOwnedEntries) {
+    if (d.launchGen && d.launchId) continue;
+    const dr = durableRows ? durableRows.get(String(d.dispatchId)) : null;
+    if (!dr || dr.clientKey !== ck || String(dr.terminalHandle || '') !== String(d.terminalHandle || '')) continue;
+    const next = dispatchRegistry.upsert(String(d.dispatchId), {
+      ...(dr.lifecycle ? { lifecycle: dr.lifecycle } : {}),
+      ...(dr.stop !== undefined ? { stop: dr.stop } : {}),
+      ...(dr.status === 'released' || dr.releasedAt ? { status: 'released' } : {}),
+    });
+    if (next) Object.assign(d, { lifecycle: next.lifecycle, stop: next.stop, status: next.status });
+  }
+  const verifiedV3 = v3Entries.filter((d) => !unverified.has(String(d.dispatchId)));
+  const launchViews = verifiedV3.length ? await reconcileLaunchViews(verifiedV3) : new Map();
+  for (const id of unverified) launchViews.set(id, 'state_unknown');
+  const viewOf = (d) => (d.launchGen && d.launchId
+    ? (launchViews.get(String(d.dispatchId)) || 'state_unknown')
+    : legacyView(d));
+  // Every row counts (pre-v3 included): when all are dead, nothing is live.
+  let blockingView = allOwnedEntries.length ? awaitLivenessFromViews(allOwnedEntries.map(viewOf)) : null;
+  if (!blockingView && WORKER_ISOLATION.enabled && !allOwnedEntries.length) {
+    // Isolated run with zero rows: unknown when the store is unreadable, else nothing live.
+    blockingView = durableRows ? 'no_live_worker' : 'state_unknown';
+  }
+  const ownedEntries = blockingView
+    ? []
+    : allOwnedEntries.filter((d) => ['running', 'legacy'].includes(viewOf(d)));
+  return { allOwnedEntries, ownedEntries, blockingView, viewOf };
+}
+
+/**
+ * This client's v3 dispatch ids whose ownership cannot be verified now: the
+ * store is unreadable, or the durable copy is missing or another launch.
+ * Their messages are still delivered, but never turned into release advice.
+ */
+function unverifiedOwnedV3(ck, owned, durableRows) {
+  const out = new Set();
+  for (const id of owned) {
+    const local = dispatchRegistry.get(id);
+    if (!local || !local.launchGen) continue;
+    const dr = durableRows ? durableRows.get(String(id)) : null;
+    if (!dr || dr.clientKey !== ck || !sameLaunchIdentity(dr, launchIdentityOf(local))) out.add(String(id));
+  }
+  return out;
+}
+
+/**
+ * Liveness and the advice derived from it for one await batch (NAS-240,
+ * design §5). Shared by a fresh await and a redelivered batch, so every
+ * liveness-derived field is recomputed together; message-derived advice
+ * (worker_done, foreign-only) comes from the batch summary unchanged.
+ */
+async function awaitLivenessAndAdvice({
+  ck, runId, owned, durableRows, summary, empty, deliveryId, effectiveTimedOut, filtered, countWindow = true,
+  messageAt = new Date().toISOString(),
+}) {
+  // Only this run's rows: liveness and counters never move onto another run's worker.
+  const { allOwnedEntries, ownedEntries, blockingView, viewOf } = await awaitLaunchState(ck, runId, owned, durableRows);
+  // Prefer entries still running / recently updated for this run.
+  let primaryEntry =
+    ownedEntries.find((d) => d.status === 'running') ||
+    ownedEntries.sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')))[0] ||
+    null;
+
+  let terminalLastOutputAt = null;
+  let terminalProbe = null;
+  if (empty && !blockingView && primaryEntry?.terminalHandle) {
+    try {
+      const snap = await terminalSnapshot(primaryEntry.terminalHandle);
+      terminalProbe = {
+        ok: snap.ok === true,
+        turns: snap.turns,
+        toolCalls: snap.toolCalls,
+        busyHint: snap.busyHint === true,
+        connected: snap.connected === true,
+        lastOutputAt: snap.lastOutputAt || null,
+      };
+      terminalLastOutputAt = snap.lastOutputAt || null;
+      // Treat busy / turns growth as activity even without lastOutputAt.
+      if (looksWorking(snap) && !terminalLastOutputAt) {
+        terminalLastOutputAt = new Date().toISOString();
+      }
+    } catch {
+      terminalProbe = { ok: false };
+    }
+  }
+
+  const prevEmpty = primaryEntry?.emptyWindowsConsecutive || 0;
+  // A redelivered batch was already counted when it was first read.
+  const emptyWindowsConsecutive = empty ? prevEmpty + (countWindow ? 1 : 0) : 0;
+  const lastActivityAt = pickLastActivityAt({
+    registryUpdatedAt: primaryEntry?.lastActivityAt || primaryEntry?.updatedAt || null,
+    terminalLastOutputAt,
+    lastMessageAt: empty ? null : messageAt,
+  });
+  const livenessInfo = blockingView
+    ? {
+        liveness: blockingView,
+        msSinceDispatch: null,
+        msSinceActivity: null,
+        emptyWindowsConsecutive: 0,
+        reason: blockingView === 'no_live_worker'
+          ? 'no owned worker of this run is running'
+          : `an owned isolated launch is ${blockingView}`,
+      }
+    : computeLiveness({
+        now: Date.now(),
+        dispatchedAt: primaryEntry?.dispatchedAt || primaryEntry?.createdAt || null,
+        lastActivityAt,
+        emptyWindowsConsecutive,
+        hasDispatch: Boolean(primaryEntry) || owned.size > 0,
+      });
+
+  let next = nextStepForAwait(summary, {
+    timedOut: effectiveTimedOut,
+    deliveryId,
+    livenessInfo: empty && !blockingView ? livenessInfo : null,
+  });
+  if (blockingView && empty) {
+    const pending = allOwnedEntries.filter((d) => viewOf(d) === blockingView).map((d) => d.dispatchId);
+    const manualIds = allOwnedEntries.filter((d) => viewOf(d) === blockingView && d.manualTeardown).map((d) => d.dispatchId);
+    next = blockingView === 'no_live_worker'
+      ? {
+          action: 'report',
+          detail: 'No owned worker of this run is running. Mailbox messages are still delivered; nothing to wait for.',
+          deliveryId: deliveryId || null,
+          liveness: blockingView,
+        }
+      : (blockingView === 'cleanup_unconfirmed' || blockingView === 'release_pending')
+        ? {
+            action: 'retry_release',
+            detail:
+              `Isolated launch cleanup is not confirmed (${blockingView}; dispatch ${pending.join(', ')}). ` +
+              'Release that dispatchId again; revocation is idempotent. Do not redispatch the task until it succeeds.' +
+              (manualIds.length ? ` Dispatch ${manualIds.join(', ')} has no recorded worker terminal: close its tab by hand.` : ''),
+            dispatchIds: pending,
+            deliveryId: deliveryId || null,
+            liveness: blockingView,
+          }
+        : {
+            action: 'release_to_retry_cleanup',
+            detail:
+              `Isolated launch state: ${blockingView} (dispatch ${pending.join(', ')}). ` +
+              'Do not redispatch and do not resend the brief. Release that dispatchId to clean up, ' +
+              'or inspect its terminal; re-await only if you know the worker is working.',
+            dispatchIds: pending,
+            deliveryId: deliveryId || null,
+            liveness: blockingView,
+          };
+  }
+  if (summary.status === 'foreign_only' || (filtered && summary.status === 'empty')) {
+    next = {
+      action: 'await',
+      detail:
+        'Mailbox had only foreign deliveries (other coordinator). Re-call await; do NOT release foreign dispatch_id. ' +
+        'Prefer summary.status; foreign_messages is informational.',
+      deliveryId: deliveryId || null,
+      note: 'Foreign worker_done never yields next.action=release.',
+      liveness: livenessInfo.liveness,
+    };
+  }
+  const unverified = unverifiedOwnedV3(ck, owned, durableRows);
+  const releaseOwned = (id) => {
+    const row = dispatchRegistry.get(String(id));
+    // Positive agreement only: a row with no recorded run is never released by advice.
+    return Boolean(owned.has(String(id)) && row && row.clientKey === ck && row.runId && String(row.runId) === String(runId));
+  };
+  // Every release selector, lists included, names only dispatches this client
+  // and run positively own and whose ownership is verified now.
+  if (Array.isArray(next.dispatchIds)) {
+    const keep = next.dispatchIds.filter((id) => releaseOwned(id) && !unverified.has(String(id)));
+    if (keep.length !== next.dispatchIds.length) {
+      // Selector and text both come from the verified set only.
+      next = keep.length
+        ? {
+            ...next,
+            dispatchIds: keep,
+            detail: `Isolated launch state: ${next.liveness} (dispatch ${keep.join(', ')}). ` +
+              'Release those dispatchIds; revocation is idempotent. Do not redispatch the task until it succeeds. ' +
+              'Other blocking dispatches of this run cannot be verified now; await again for them.',
+          }
+        : {
+            action: 'await',
+            detail: 'Ownership of the blocking dispatch cannot be verified right now. Do not release it on this reply; await again.',
+            deliveryId: deliveryId || null,
+            liveness: 'state_unknown',
+          };
+    }
+  }
+  if (next.action === 'release' && !next.dispatchId) {
+    next = {
+      action: 'await',
+      detail: 'No verified dispatch to release in this batch; await again.',
+      deliveryId: deliveryId || null,
+    };
+  }
+  if (next.action === 'release' && next.dispatchId && unverified.has(String(next.dispatchId))) {
+    next = {
+      action: 'await',
+      detail: 'Ownership of this dispatch cannot be verified right now (durable store unreadable or changed). ' +
+        'Do not release it on this reply; await again.',
+      deliveryId: deliveryId || null,
+      unverifiedDispatchId: next.dispatchId,
+    };
+  }
+  if (next.action === 'release' && next.dispatchId && !releaseOwned(next.dispatchId)) {
+    next = {
+      action: 'await',
+      detail: 'Suppressed release of foreign dispatch_id. Re-await for your own worker_done.',
+      deliveryId: deliveryId || null,
+      foreignDispatchId: next.dispatchId,
+      note: 'next.action never releases another coordinator\'s worker.',
+    };
+  }
+
+  return {
+    allOwnedEntries, blockingView, primaryEntry, terminalProbe, emptyWindowsConsecutive, lastActivityAt, livenessInfo, next,
   };
 }
 
@@ -2622,7 +3629,10 @@ async function awaitDispatch(args = {}) {
   const res = env.result || env;
   const rawMessages = res.messages || [];
   const deliveryId = pick(res, 'deliveryId', 'delivery_id');
-  const owned = ownershipFor(currentClientKey()).dispatches;
+  const ck = currentClientKey();
+  // Verified ownership first, then partition this same batch (never consume twice).
+  const durableRows = await importDurableOwnership(ck, runId);
+  const owned = ownershipFor(ck).dispatches;
   const { own: messages, foreign: foreignMessages, filtered } = partitionMailbox(
     rawMessages,
     owned,
@@ -2647,79 +3657,37 @@ async function awaitDispatch(args = {}) {
   const empty = summary.status === 'empty' || summary.status === 'foreign_only';
   const effectiveTimedOut = res.timedOut === true || (empty && !deliveryId && !filtered);
 
-  // --- NAS-240: liveness from dispatch registry + optional terminal activity ---
-  const ck = currentClientKey();
-  // Only this run's rows: liveness and counters never move onto another run's worker.
-  const ownedEntries = rowsForAwaitRun(dispatchRegistry.list({ clientKey: ck }), runId, owned);
-  // Prefer entries still running / recently updated for this run.
-  let primaryEntry =
-    ownedEntries.find((d) => d.status === 'running') ||
-    ownedEntries.sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')))[0] ||
-    null;
-
-  let terminalLastOutputAt = null;
-  let terminalProbe = null;
-  if (empty && primaryEntry?.terminalHandle) {
-    try {
-      const snap = await terminalSnapshot(primaryEntry.terminalHandle);
-      terminalProbe = {
-        ok: snap.ok === true,
-        turns: snap.turns,
-        toolCalls: snap.toolCalls,
-        busyHint: snap.busyHint === true,
-        connected: snap.connected === true,
-        lastOutputAt: snap.lastOutputAt || null,
-      };
-      terminalLastOutputAt = snap.lastOutputAt || null;
-      // Treat busy / turns growth as activity even without lastOutputAt.
-      if (looksWorking(snap) && !terminalLastOutputAt) {
-        terminalLastOutputAt = new Date().toISOString();
-      }
-    } catch {
-      terminalProbe = { ok: false };
+  // Brief-ack evidence first (design §5 step 8): the advice below must see a
+  // launch this batch just confirmed.
+  const promotedIds = new Set();
+  const briefAckUnrecorded = new Set();
+  for (const m of messages) {
+    if (msgType(m) !== 'heartbeat') continue;
+    const did = pick(m, 'dispatchId', 'dispatch_id') || pick(m?.payload || {}, 'dispatchId', 'dispatch_id');
+    if (!did || !owned.has(String(did))) continue;
+    const existing = dispatchRegistry.get(String(did));
+    if (!existing?.launchGen || String(existing.clientKey) !== ck || existing.lifecycle !== 'provisioning') continue;
+    let p = m?.payload;
+    if (typeof p === 'string') {
+      try { p = JSON.parse(p); } catch { /* plain text payload */ }
     }
+    const bodyText = typeof p === 'string' ? p : String(p?.body ?? m?.body ?? '');
+    // Only an ack sent from the bound worker tab counts (the relay forces
+    // --from to the capability's signed tab and forwards only verified acks).
+    const fromHandle = pick(m, 'from_handle', 'from') || pick(m?.payload || {}, 'from_handle', 'from');
+    if (!fromHandle || String(fromHandle) !== String(existing.terminalHandle || '')) continue;
+    // Durable first: the local row moves only after running reads back.
+    const ackRes = await confirmBriefDelivery(String(did), bodyText);
+    if (ackRes.matched && ackRes.lifecycle === 'running' && !ackRes.retry) promotedIds.add(String(did));
+    else if (ackRes.matched && ackRes.retry) briefAckUnrecorded.add(String(did));
   }
 
-  const prevEmpty = primaryEntry?.emptyWindowsConsecutive || 0;
-  const emptyWindowsConsecutive = empty ? prevEmpty + 1 : 0;
-  const lastActivityAt = pickLastActivityAt({
-    registryUpdatedAt: primaryEntry?.lastActivityAt || primaryEntry?.updatedAt || null,
-    terminalLastOutputAt,
-    lastMessageAt: empty ? null : new Date().toISOString(),
+  // --- NAS-240: liveness from dispatch registry + optional terminal activity ---
+  const {
+    blockingView, primaryEntry, terminalProbe, emptyWindowsConsecutive, lastActivityAt, livenessInfo, next,
+  } = await awaitLivenessAndAdvice({
+    ck, runId, owned, durableRows, summary, empty, deliveryId, effectiveTimedOut, filtered,
   });
-  const livenessInfo = computeLiveness({
-    now: Date.now(),
-    dispatchedAt: primaryEntry?.dispatchedAt || primaryEntry?.createdAt || null,
-    lastActivityAt,
-    emptyWindowsConsecutive,
-    hasDispatch: Boolean(primaryEntry) || owned.size > 0,
-  });
-
-  let next = nextStepForAwait(summary, {
-    timedOut: effectiveTimedOut,
-    deliveryId,
-    livenessInfo: empty ? livenessInfo : null,
-  });
-  if (summary.status === 'foreign_only' || (filtered && summary.status === 'empty')) {
-    next = {
-      action: 'await',
-      detail:
-        'Mailbox had only foreign deliveries (other coordinator). Re-call await; do NOT release foreign dispatch_id. ' +
-        'Prefer summary.status; foreign_messages is informational.',
-      deliveryId: deliveryId || null,
-      note: 'Foreign worker_done never yields next.action=release.',
-      liveness: livenessInfo.liveness,
-    };
-  }
-  if (next.action === 'release' && next.dispatchId && owned.size > 0 && !owned.has(String(next.dispatchId))) {
-    next = {
-      action: 'await',
-      detail: 'Suppressed release of foreign dispatch_id. Re-await for your own worker_done.',
-      deliveryId: deliveryId || null,
-      foreignDispatchId: next.dispatchId,
-      note: 'next.action never releases another coordinator\'s worker.',
-    };
-  }
 
   // Surface dispatch status + redacted transcript snippets via resources.
   // NAS-248 P0 #4: never bind/claim clientKey here. Only update rows already
@@ -2778,7 +3746,7 @@ async function awaitDispatch(args = {}) {
         });
       }
     }
-  } else if (primaryEntry?.dispatchId && empty) {
+  } else if (!blockingView && primaryEntry?.dispatchId && empty) {
     // Advance empty-window counter + activity on the tracked worker.
     const didStr = String(primaryEntry.dispatchId);
     if (owned.has(didStr) && primaryEntry.clientKey && String(primaryEntry.clientKey) === ck) {
@@ -2790,6 +3758,7 @@ async function awaitDispatch(args = {}) {
       });
     }
   }
+
 
   return {
     ok: described.ok !== false && !env.error,
@@ -2814,11 +3783,24 @@ async function awaitDispatch(args = {}) {
     sender_handle: sender.handle,
     run_use_skipped: runUseSkipped || undefined,
     ack_dropped: ackDropped || undefined,
+    brief_ack_confirmed: promotedIds.size ? [...promotedIds] : undefined,
+    brief_ack_unrecorded: briefAckUnrecorded.size ? [...briefAckUnrecorded] : undefined,
   };
 }
 
 
 async function releaseWorker(args = {}) {
+  // A handle-only retry of a provisional release that already completed
+  // (possibly in another bridge process): replaying the answer needs no
+  // runtime, so it comes before the readiness check.
+  {
+    const ck0 = currentClientKey();
+    const hintHandle = String(args.terminal_handle || args.handle || '').trim();
+    if (hintHandle && !String(args.dispatch_id || '').trim() && !provisionalLaunchFor(hintHandle, ck0)) {
+      const done = completedProvisionalRelease(ck0, hintHandle);
+      if (done) return { ...done, replayed: true };
+    }
+  }
   try {
     await ensureRuntimeReady();
   } catch (e) {
@@ -2827,15 +3809,20 @@ async function releaseWorker(args = {}) {
   // NAS-248 / NAS-202: ownership of dispatchId AND handle is judged BEFORE any
   // effect (lookup, worker-release, close). executeReleaseWorker enforces that
   // ordering; this wrapper only supplies live deps + I/O.
+  const clientKey = currentClientKey();
   const ownershipDeps = {
     dispatchRegistry,
     clientOwnership,
     senderCaches,
     coordinatorHandles,
+    // Provisional worker tabs of this client (design §10): conflict adoption
+    // may have dropped them from the ordinary sets.
+    ownedHandles: provisionalHandlesFor(clientKey),
   };
   const releasedIds = new Set();
+  const lifecycleIds = new Set();
   const result = await executeReleaseWorker(args, {
-    clientKey: currentClientKey(),
+    clientKey,
     ownershipDeps,
     runJson,
     envOk,
@@ -2845,27 +3832,47 @@ async function releaseWorker(args = {}) {
     upsertDispatch: (id, row) => {
       const next = dispatchRegistry.upsert(id, row);
       if (next?.status === 'released') releasedIds.add(String(next.dispatchId));
+      if (row && row.lifecycle) lifecycleIds.add(String(id));
       return next;
     },
-    // Isolated workers other bridge processes may still run (durable store).
-    purgeWorkerCreds: async (opts = {}) => {
-      const did = opts.dispatchId != null ? String(opts.dispatchId).trim() : '';
-      const out = { ok: true, cap: null, creds: null };
-      if (did) {
-        try {
-          await markWorkerCapPurge(did);
-          out.cap = { ok: true, dispatchId: did };
-        } catch (e) {
-          out.ok = false;
-          out.cap = { ok: false, error: String(e?.message || e) };
-        }
-      }
-      // The shared worker credentials are not removed on release (host-wide;
-      // a release cannot prove no other worker still needs them).
-      out.creds = { skipped: 'shared_credentials_kept_on_release' };
-      return out;
-    },
+    isolationEnabled: WORKER_ISOLATION.enabled === true,
+    revokeLaunch: ({ gen, launchId }) => isolatedLauncher.revoke({ gen, launchId }),
+    provisionalLaunchFor: (handle) => provisionalLaunchFor(handle, clientKey),
   });
+  // release_pending / released lifecycle writes are persisted even when the
+  // release is not (yet) clean, so a restart never shows the worker running.
+  for (const id of lifecycleIds) {
+    if (releasedIds.has(id)) continue;
+    const row = dispatchRegistry.listOwnershipBindings().find((b) => b.dispatchId === id);
+    if (row) {
+      try {
+        await persistOwnershipBindings([row]);
+      } catch { /* retried with the next ownership write */ }
+    }
+  }
+  if (result && result.ok === true && result.terminal_handle) {
+    const h = String(result.terminal_handle);
+    // The launch identity is dropped only once the completion is recorded;
+    // otherwise a retry repeats the (idempotent) revoke and close.
+    if (!provisionalLaunchFor(h, clientKey)) {
+      // nothing provisional to retire
+    } else if (rememberProvisionalRelease(clientKey, h, result)) {
+      provisionalLaunches.delete(h);
+    } else {
+      // Cleanup succeeded, but a retry after a lost reply could not be
+      // answered from the record: say so, and keep the launch identity so a
+      // retry repeats the idempotent revoke and close.
+      result.teardown = 'complete';
+      result.record_persisted = false;
+      result.retryable = true;
+      result.next = {
+        action: 'retry_release',
+        terminal_handle: h,
+        detail: 'Cleanup succeeded, but its completion record was not saved. Call release again with the same ' +
+          'terminalHandle (safe: revoke and close are idempotent) until record_persisted is not false; do not finish yet.',
+      };
+    }
+  }
   // Persist the owner-checked release itself: the merge only ever moves a
   // durable row forward to `released`, so a restart cannot restore it as
   // running.
@@ -3350,8 +4357,54 @@ async function mailboxCallWithRedelivery(op, a, clientKey, signal) {
     if (claimed) {
       log(`redelivering a ${op} batch the caller never received (${key})`);
       settleClaimOnResponse(key, claimed.id, op);
+      // Keep the batch, delivery id, ack result and message-derived advice;
+      // recompute every liveness-derived field together, since the launch
+      // state may have changed since the batch was stashed (design §5).
+      let refreshed = {};
+      const r = claimed.result;
+      if (op === 'await' && r && typeof r === 'object' && r.summary) {
+        try {
+          const rid = r.run_id || a.run_id || a.runId;
+          if (rid) {
+            const durableRows = await importDurableOwnership(clientKey, rid);
+            const empty = r.summary.status === 'empty' || r.summary.status === 'foreign_only';
+            const fresh2 = await awaitLivenessAndAdvice({
+              ck: clientKey, runId: rid, owned: ownershipFor(clientKey).dispatches, durableRows,
+              summary: r.summary, empty, deliveryId: r.deliveryId || null,
+              effectiveTimedOut: r.timedOut === true, filtered: Boolean(r.foreign_filtered), countWindow: false,
+              // The messages are as old as the read that consumed them.
+              messageAt: new Date(Number.isFinite(claimed.at) ? claimed.at : Date.now()).toISOString(),
+            });
+            const li = fresh2.livenessInfo;
+            refreshed = {
+              next: fresh2.next,
+              liveness: li.liveness,
+              msSinceDispatch: li.msSinceDispatch,
+              msSinceActivity: li.msSinceActivity,
+              emptyWindowsConsecutive: li.emptyWindowsConsecutive,
+              livenessReason: li.reason,
+              terminalProbe: fresh2.terminalProbe || undefined,
+            };
+          }
+        } catch {
+          // Liveness could not be recomputed: say so rather than replay stale advice.
+          // Every liveness-derived field is cleared together; none is replayed stale.
+          const cleared = {
+            liveness: 'unknown',
+            livenessReason: 'launch state could not be re-read; await again for liveness',
+            msSinceDispatch: null,
+            msSinceActivity: null,
+            emptyWindowsConsecutive: null,
+            terminalProbe: undefined,
+          };
+          refreshed = r.summary && (r.summary.status === 'empty' || r.summary.status === 'foreign_only')
+            ? { ...cleared, next: { action: 'await', detail: 'Launch state could not be re-read for this redelivered batch. Await again.', deliveryId: r.deliveryId || null } }
+            : cleared;
+        }
+      }
       return {
         ...claimed.result,
+        ...refreshed,
         redelivered: true,
         ...(fresh ? { ack_result: ackOutcomeOf(fresh) } : {}),
       };
@@ -4056,6 +5109,10 @@ async function handleWorkerOrchHttp(req, res) {
   if (req.method !== 'POST') {
     return sendJson(res, 405, { ok: false, error: 'method not allowed' }, { allow: 'POST' });
   }
+  // Only an isolated Linux bridge serves workers (design §6).
+  if (!WORKER_ISOLATION.enabled || process.platform !== 'linux') {
+    return sendJson(res, 503, { ok: false, error: 'worker_relay_disabled', message: 'worker isolation not enabled' });
+  }
   if (!WORKER_ISOLATION.hmacSecret) {
     return sendJson(res, 503, { ok: false, error: 'worker hmac not configured' });
   }
@@ -4071,6 +5128,19 @@ async function handleWorkerOrchHttp(req, res) {
   if (!verified.ok) {
     log(`worker-orch deny code=${verified.code}`);
     return sendJson(res, 401, { ok: false, error: verified.code, message: verified.message });
+  }
+  // The capability counts only while its launch is committed in the current
+  // generation and this exact token is the one that was committed (design §6).
+  const claims = verified.payload;
+  const admit = launchAdmitted(String(claims.gen), String(claims.launchId));
+  const st = admit.state || null;
+  if (!admit.ok || !st ||
+      String(st.dispatchId || '') !== String(claims.dispatchId || '') ||
+      String(st.taskId || '') !== String(claims.taskId || '') ||
+      String(st.tokenDigest || '') !== sha256Hex(token)) {
+    const code = admit.ok ? 'capability_not_committed' : (admit.reason || 'capability_not_committed');
+    log(`worker-orch deny code=${code}`);
+    return sendJson(res, 403, { ok: false, error: 'capability_not_committed', message: `capability not admitted (${code})` });
   }
   const parsed = parseWorkerOrchArgv(argv);
   const authz = authorizeWorkerOrch({ parsed, payload: verified.payload });
@@ -4091,9 +5161,35 @@ async function handleWorkerOrchHttp(req, res) {
   }
   // Do NOT inject the coordinator pin. Worker lifecycle signals must come
   // from the dispatched pane; --from is the worker terminal handle.
-  const fromHandle = getArgFlag(relayArgv, '--from') || verified.payload.terminalHandle;
-  if (fromHandle && !relayArgv.includes('--from')) {
-    relayArgv.push('--from', String(fromHandle));
+  // The sender is always the capability's signed worker tab.
+  const signedFrom = verified.payload.terminalHandle;
+  const givenFrom = getArgFlag(relayArgv, '--from');
+  if (givenFrom && (!signedFrom || String(givenFrom) !== String(signedFrom))) {
+    log('worker-orch deny code=from_mismatch');
+    return sendJson(res, 403, { ok: false, error: 'from_mismatch', message: '--from must be the worker tab this capability was minted for' });
+  }
+  if (signedFrom && !givenFrom) relayArgv.push('--from', String(signedFrom));
+
+  // A brief-ack is forwarded only once its binding verifies exactly.
+  if (parsed.type === 'heartbeat' && parsed.body) {
+    let pre;
+    try {
+      pre = await briefAckPrecheck(claims, parsed.body);
+    } catch {
+      pre = { forward: false, status: 503, error: 'brief_ack_not_recorded' };
+    }
+    if (!pre.forward) {
+      log(`worker-orch brief-ack not forwarded dispatch=${verified.payload.dispatchId || '-'} (${pre.error})`);
+      return sendJson(res, pre.status, {
+        ok: false,
+        exitCode: 1,
+        error: pre.error,
+        retryable: pre.status === 503,
+        message: pre.status === 503
+          ? 'the brief-ack could not be verified; send the same brief-ack again'
+          : 'this brief-ack does not match the brief of this launch; re-read the brief and send its exact brief-ack line',
+      });
+    }
   }
 
   const timeoutMs = parsed.verb === 'ask' ? 620_000 : 60_000;
@@ -4102,6 +5198,48 @@ async function handleWorkerOrchHttp(req, res) {
   const lifecycle = described?.envelope?.result?.lifecycle;
   const rejected = lifecycle && lifecycle.action === 'rejected';
   const ok = !rejected && (envOk(described) || described?.ok === true);
+  // A relayed brief-ack is the delivery evidence (design §5 step 8). It is
+  // answered as success only once the durable row says running; otherwise the
+  // worker is told to send the ack again.
+  if (ok && parsed.type === 'heartbeat' && parsed.body) {
+    let ack;
+    try {
+      ack = await confirmBriefDelivery(String(claims.dispatchId), parsed.body, claims);
+    } catch (e) {
+      ack = { matched: true, retry: true, reason: String(e?.message || e) };
+    }
+    // Success only for the exact durable `running` row of this launch.
+    if (ack.matched && ack.mismatch) {
+      log(`worker-orch brief-ack with a wrong nonce dispatch=${expectedDispatch || '-'}`);
+      return sendJson(res, 409, {
+        ok: false,
+        exitCode: 1,
+        error: 'brief_ack_mismatch',
+        retryable: false,
+        message: 'this brief-ack does not match the brief of this launch; re-read the brief and send its exact brief-ack line',
+      });
+    }
+    if (ack.matched && ack.ended) {
+      log(`worker-orch brief-ack for an ended launch dispatch=${expectedDispatch || '-'} (${ack.view || ack.lifecycle})`);
+      return sendJson(res, 409, {
+        ok: false,
+        exitCode: 1,
+        error: 'launch_ended',
+        retryable: false,
+        message: 'this launch was stopped; do not start the task',
+      });
+    }
+    if (ack.matched && (ack.retry || ack.lifecycle !== 'running')) {
+      log(`worker-orch brief-ack not recorded dispatch=${expectedDispatch || '-'} (${ack.reason || 'unknown'})`);
+      return sendJson(res, 503, {
+        ok: false,
+        exitCode: 1,
+        error: 'brief_ack_not_recorded',
+        retryable: true,
+        message: 'the brief-ack was relayed but not recorded; send the same brief-ack again',
+      });
+    }
+  }
   return sendJson(res, ok ? 200 : 502, {
     ok,
     exitCode: ok ? 0 : 1,
@@ -4549,10 +5687,10 @@ function startStdioServer() {
 }
 
 function startHttpServer() {
-  const portArg = process.argv.indexOf('--port');
-  const PORT = portArg > -1 ? Number(process.argv[portArg + 1]) : Number(process.env.PORT || 8787);
+  const PORT = LISTEN_PORT;
   server.listen(PORT, '127.0.0.1', () => {
-    log(`orca-bridge v${VERSION} listening on 127.0.0.1:${PORT}`);
+    BOUND_PORT = server.address()?.port || PORT;
+    log(`orca-bridge v${VERSION} listening on 127.0.0.1:${BOUND_PORT}`);
     log(`orca binary: ${orcaBinary()} | hindsight proxy → ${HINDSIGHT_URL.href}`);
     log(`toolsets: [${TOOLSET_GATE.enabledList.join(',')}] source=${TOOLSET_GATE.source}` +
       (TOOLSET_GATE.readOnly ? ' read-only' : ''));

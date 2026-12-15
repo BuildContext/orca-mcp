@@ -139,7 +139,10 @@ racing read→sign→write — so migration runs only with the **bridge stopped*
    If the signer socket is down the CLI exits **non-zero** with a clear message
    (never silent no-op).
 
-5. **Install 0.3.3** tree + bridge unit (still stopped):
+5. **Install the bridge tree** + bridge unit (still stopped). This section is
+   the NAS-255 history for 0.3.3; for worker isolation protocol 3 (step 6) the
+   tree must be a protocol-3 release: the installer refuses a `server.mjs`
+   without `lib/isolated-launch.mjs`.
    ```bash
    # copy/checkout 0.3.3 into /opt/orca-mcp (MUST be outside /home)
    sudo install -m 644 deploy/linux/orca-bridge.service /etc/systemd/system/orca-bridge.service
@@ -151,13 +154,26 @@ racing read→sign→write — so migration runs only with the **bridge stopped*
 
 6. **Optional worker isolation (NAS-255)** — still stopped:
    ```bash
-   sudo ./deploy/linux/install-worker-uid.sh
-   # creates orca-worker, wrappers, sudoers, /etc/orca-mcp/worker-isolation.env
+   # The orca (997) and orca-worker (994:994, home /home/orca-worker) accounts
+   # must already exist: the installer checks them and never creates accounts.
    openssl rand -hex 32
-   # add to /etc/orca-mcp/env (mode 600):
+   # add to /etc/orca-mcp/env (mode 600) BEFORE installing; the installer reads
+   # the unit's environment and lists any missing line:
    #   ORCA_BRIDGE_WORKER_ISOLATION=1
-   #   ORCA_BRIDGE_WORKER_HMAC_SECRET=<hex>
-   # merge other keys from /etc/orca-mcp/worker-isolation.env
+   #   ORCA_BRIDGE_WORKER_USER=orca-worker
+   #   ORCA_BRIDGE_WORKER_UID=994
+   #   ORCA_BRIDGE_WORKER_LAUNCH_WRAPPER=/usr/local/lib/orca-mcp/orca-omp-as-worker.sh
+   #   ORCA_BRIDGE_WORKER_HMAC_SECRET=<hex>   (never ORCA_BRIDGE_TOKEN)
+   sudo ./deploy/linux/install-worker-uid.sh --dry-run
+   sudo ./deploy/linux/install-worker-uid.sh --confirm-bridge-v3 --no-start
+   # protocol 3: fences the bridge and sudoers, drains, installs helper + launcher,
+   # re-enables sudoers after `sudo -l -U orca` matches exactly and no sudoers
+   # rule names a group the bridge runs with (needs cvtsudoers, sudo >= 1.8.23;
+   # ExecStart= must not use the +, ! or !! prefixes)
+   # (see docs/design/seed-helper.md §9)
+   # exit 78: partial install, both fragments disabled (verified); fix and re-run
+   # exit 79: partial install AND a grant may remain: remove
+   #          /etc/sudoers.d/orca-mcp-workers and orca-mcp-seed-creds by hand
    setfacl -R -x u:orca-worker /home/orca/orca/workspaces
    setfacl -k /home/orca/orca/workspaces
    # per-tree grants happen at isolated dispatch (do not re-apply a default ACL here)
@@ -203,8 +219,12 @@ Touches **only**:
 
 - Store files: restore the `*.pre-sign-*.bak` next to each store, then start the
   previous bridge build (unsigned load path).
-- Worker isolation alone: set `ORCA_BRIDGE_WORKER_ISOLATION=0` (or remove), restart
-  bridge; leave the `orca-worker` account in place.
+- Worker isolation alone: after a protocol-3 install the bridge refuses to
+  dispatch with isolation off while `/var/lib/orca-mcp/isolation-required`
+  exists. To run deliberately without isolation, remove that file as root,
+  set `ORCA_BRIDGE_WORKER_ISOLATION=0`, and restart the bridge; leave the
+  `orca-worker` account in place. To go back to the pre-v3 release, follow the
+  downgrade procedure in `docs/design/seed-helper.md` §9 (`--downgrade-check`).
 
 ## Linux VM — worker-uid-only fragment (bridge already on signed stores)
 
@@ -214,15 +234,20 @@ already applied) and you are enabling NAS-255 later.
 1. **Prep (no restart yet)**
    ```bash
    cd /path/to/orca-mcp   # this release / checkout
-   sudo ./deploy/linux/install-worker-uid.sh
-   # creates orca-worker, installs wrappers + sudoers, writes /etc/orca-mcp/worker-isolation.env
-   ```
-2. **HMAC secret**
-   ```bash
    openssl rand -hex 32
    # add to /etc/orca-mcp/env (mode 600, owned by root:orca or root:root):
+   # one assignment per line, exactly:
+   #   ORCA_BRIDGE_WORKER_ISOLATION=1
+   #   ORCA_BRIDGE_WORKER_USER=orca-worker
+   #   ORCA_BRIDGE_WORKER_UID=994
+   #   ORCA_BRIDGE_WORKER_LAUNCH_WRAPPER=/usr/local/lib/orca-mcp/orca-omp-as-worker.sh
    #   ORCA_BRIDGE_WORKER_HMAC_SECRET=<hex>
-   # merge other keys from /etc/orca-mcp/worker-isolation.env
+   ```
+2. **Install**
+   ```bash
+   sudo ./deploy/linux/install-worker-uid.sh --dry-run   # lists any missing env line
+   sudo ./deploy/linux/install-worker-uid.sh --confirm-bridge-v3 --no-start
+   # accounts must already exist; installs helper, launcher and sudoers (protocol 3)
    ```
 3. **Repo/worktree ACLs** — strip the old recursive+default grant, then let dispatch grant per tree:
    ```bash

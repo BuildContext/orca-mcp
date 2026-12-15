@@ -59,6 +59,8 @@
     "lib/ack-outcome.mjs",
     "lib/ownership-persist.mjs",
     "lib/release-worker.mjs",
+    "lib/isolated-launch.mjs",
+    "lib/launch-lifecycle.mjs",
     "lib/gitdir-guard.mjs",
     "lib/worktree-acl.mjs",
     "lib/isolated-git.mjs",

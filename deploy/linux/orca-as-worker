@@ -5,36 +5,19 @@
 # the sudo secure_path, no ~/.local/bin) can run `orca orchestration send`
 # and actually deliver worker_done.
 #
-# When a capability file is readable this execs the orch helper (HMAC →
-# bridge HTTP relay). Otherwise it falls through to the host AppImage CLI
-# so a mistaken 997 invocation of /usr/local/bin/orca still works.
+# As uid 994 with a committed capability this execs the orch helper (HMAC →
+# bridge HTTP relay). As uid 994 without one it fails closed (exit 78).
+# Any other uid falls through to the host AppImage CLI so a mistaken 997
+# invocation of /usr/local/bin/orca still works.
 set -euo pipefail
 
+# Only uid 994 asks the protocol-3 resolver; any other uid uses the host CLI.
 find_cap_file() {
-  if [[ -n "${ORCA_WORKER_CAP_FILE:-}" && -r "${ORCA_WORKER_CAP_FILE}" ]]; then
-    printf '%s\n' "${ORCA_WORKER_CAP_FILE}"
-    return 0
-  fi
-  local home="${HOME:-}"
-  if [[ -n "${home}" && -r "${home}/.orca-worker/current-cap.json" ]]; then
-    printf '%s\n' "${home}/.orca-worker/current-cap.json"
-    return 0
-  fi
-  local prev="" a
-  for a in "$@"; do
-    if [[ "${prev}" == "--dispatch-id" && -n "${a}" && "${a}" =~ ^[A-Za-z0-9._:-]{1,128}$ ]]; then
-      local f="/run/orca-mcp/worker-caps/${a}.json"
-      if [[ -r "${f}" ]]; then
-        printf '%s\n' "${f}"
-        return 0
-      fi
-    fi
-    prev="${a}"
-  done
-  return 1
+  [[ "$(id -u)" == "994" ]] || return 1
+  /usr/bin/python3 -IS /usr/local/lib/orca-mcp/orca_seed.py resolve -- "$@"
 }
 
-HELPER="${ORCA_WORKER_ORCH_HELPER:-/usr/local/lib/orca-mcp/orca-worker-orch.sh}"
+HELPER=/usr/local/lib/orca-mcp/orca-worker-orch.sh
 CAP=""
 if CAP="$(find_cap_file "$@")"; then
   export ORCA_WORKER_CAP_FILE="${CAP}"
@@ -43,6 +26,11 @@ if CAP="$(find_cap_file "$@")"; then
     exit 127
   fi
   exec "${HELPER}" "$@"
+fi
+
+if [[ "$(id -u)" == "994" ]]; then
+  echo "orca: no committed capability for this worker" >&2
+  exit 78
 fi
 
 # Host fallback — never used by uid 994 (no runtime metadata).

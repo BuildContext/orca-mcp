@@ -11,40 +11,12 @@
 # Also exec'd by /usr/local/bin/orca when a cap file is readable.
 set -euo pipefail
 
+# Capability lookup is the protocol-3 resolver: the launch identity the
+# launcher exported (ORCA_WORKER_GEN / ORCA_WORKER_LAUNCH_ID), or after an
+# environment loss a --dispatch-id whose durable record names a committed
+# launch of the current generation. No default file, no task-id fallback.
 find_cap_file() {
-  if [[ -n "${ORCA_WORKER_CAP_FILE:-}" && -r "${ORCA_WORKER_CAP_FILE}" ]]; then
-    printf '%s\n' "${ORCA_WORKER_CAP_FILE}"
-    return 0
-  fi
-  local home="${HOME:-/home/orca-worker}"
-  if [[ -r "${home}/.orca-worker/current-cap.json" ]]; then
-    printf '%s\n' "${home}/.orca-worker/current-cap.json"
-    return 0
-  fi
-  local prev="" a
-  for a in "$@"; do
-    if [[ "${prev}" == "--dispatch-id" && -n "${a}" && "${a}" =~ ^[A-Za-z0-9._:-]{1,128}$ ]]; then
-      local f="/run/orca-mcp/worker-caps/${a}.json"
-      if [[ -r "${f}" ]]; then
-        printf '%s\n' "${f}"
-        return 0
-      fi
-    fi
-    if [[ "${prev}" == "--task-id" && -n "${a}" && "${a}" =~ ^[A-Za-z0-9._:-]{1,128}$ ]]; then
-      local ptr="/run/orca-mcp/worker-caps/by-task/${a}"
-      if [[ -r "${ptr}" ]]; then
-        local did
-        did="$(tr -d '[:space:]' < "${ptr}")"
-        local f="/run/orca-mcp/worker-caps/${did}.json"
-        if [[ -r "${f}" ]]; then
-          printf '%s\n' "${f}"
-          return 0
-        fi
-      fi
-    fi
-    prev="${a}"
-  done
-  return 1
+  /usr/bin/python3 -IS /usr/local/lib/orca-mcp/orca_seed.py resolve -- "$@"
 }
 
 # Never open *bridge* secrets. Check the bridge HOME, not $HOME — the worker
@@ -66,7 +38,7 @@ done
 
 CAP_FILE=""
 if ! CAP_FILE="$(find_cap_file "$@")"; then
-  echo "orca-worker-orch: capability file missing — bridge did not mint a worker capability" >&2
+  echo "orca-worker-orch: no committed capability for this worker" >&2
   exit 78
 fi
 
@@ -93,7 +65,7 @@ Commands:
   orchestration send|ask|check …
   worker_done|ask|heartbeat|escalation|check
 
-Reads /run/orca-mcp/worker-caps/<dispatchId>.json (or ~/.orca-worker/current-cap.json)
+Reads this launch's /run/orca-mcp/worker-caps/<launchId>.json (protocol 3)
 and POSTs to the bridge /worker/orch endpoint. Capability is never printed.
 EOF
   exit 0
