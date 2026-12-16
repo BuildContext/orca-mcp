@@ -1,6 +1,38 @@
 # Changelog
 
-## Unreleased
+## 0.3.7 — 2026-12-16
+
+### Added (remote orchestrator: `action=orch` / `action=hs`)
+
+- **Opt-in `action=orch` / `action=hs`.** Runs the dev-tools orchestration
+  scripts on the host for a coordinator that is not an Orca session: `orch`
+  `preflight`, `plan-section`, `run-init`, `start`, `log`, `ask`, `pr-loop`;
+  `hs` `brief`, `recall`, `sync-run`. Off unless `ORCA_BRIDGE_HS_DIR` points
+  at a dev-tools clone (`ORCA_BRIDGE_HS_ORCH_DIR`, `ORCA_BRIDGE_HS_RUNLOG_DIR`,
+  `ORCA_BRIDGE_HS_COORDINATOR`, `ORCA_BRIDGE_HS_AKV` optional). Owner commands
+  are never exposed, every value is validated, free text never becomes a
+  flag, bridge secrets are stripped from the child env. `orch start` runs
+  with `--json`, pins `ORCH_FROM`/`ORCH_REPLY_TO` to the bridge sender and
+  binds dispatch ownership so `await`/`release` work. Tiers: `orch` =
+  dispatch, `hs` = status. `health` reports `hsOrch`.
+- Clients with a tool schema cached from before `orch`/`hs` existed can pass
+  `args: ["<command>", "<params JSON>"]`.
+- Before `orch preflight`, a detached and clean orchestration tree is
+  checked out at `origin/main` (`orchDirRefresh` in the result); a branch,
+  local changes or a non-git dir are left alone.
+
+### Fixed
+
+- `orch start` records the validated `params.repo` as the sender repo hint,
+  so a new OAuth client no longer fails with `no_sender_terminal` when
+  `ORCA_BRIDGE_DEFAULT_REPO` is unset.
+- `orch ask --run` passes the run file from the runlog tree (where `run-init`
+  and `log` keep it). `orch start` workers are bound with
+  `workerIsolation:false`, so `release` no longer calls the seed helper and
+  fails with `credential_purge_failed`.
+- `await`: quoted markup in a `worker_done` (`<!-- … -->`, `<br />`,
+  `Map<K, V>`, `<sha>`) is no longer flagged as an unfilled template
+  placeholder (`fake_worker_done`); `<short status>` still is.
 
 ### Changed
 
