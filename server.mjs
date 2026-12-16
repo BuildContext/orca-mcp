@@ -3584,6 +3584,9 @@ async function hsOrchCall(tool, a) {
         agent: started.agent || null,
         name: typeof req.params?.name === 'string' ? req.params.name : null,
         worktree: typeof req.params?.worktree === 'string' ? req.params.worktree : null,
+        // orch start launches through orch.mjs: the bridge mints no worker capability and
+        // seeds no credentials, so release has nothing to purge (no sudo seed helper).
+        extra: { workerIsolation: false, workerCapabilityMinted: false },
       });
       result.dispatch = started;
       result.ownership = bind?.ok === false ? { ok: false, reason: bind.reason || bind.error || 'refused' } : { ok: true };
