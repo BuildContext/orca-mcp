@@ -1,6 +1,50 @@
 # Changelog
 
-## Unreleased
+## 0.3.7 — 2026-12-17
+
+### Added (remote orchestrator actions: `action=orch` / `action=memory`)
+
+- **Opt-in `action=orch` and `action=memory` (alias `hs`).** Lets a
+  coordinator that is not an Orca session (for example a cloud agent on this
+  bridge) drive an orchestration toolkit that lives on the host. The bridge
+  runs two operator-configured executables with a fixed command set: `orch`
+  `preflight`, `plan-section`, `run-init`, `start`, `log`, `ask`, `pr-loop`;
+  `memory` `brief`, `recall`, `sync-run`. Each action is off unless its
+  command is set: `ORCA_BRIDGE_ORCH_CMD`, `ORCA_BRIDGE_MEMORY_CMD` (absolute
+  paths). Optional: `ORCA_BRIDGE_ORCH_DIR`, `ORCA_BRIDGE_ORCH_RUNS_DIR`,
+  `ORCA_BRIDGE_ORCH_COORDINATOR`, `ORCA_BRIDGE_ORCH_GH_OWNERS` (pr-loop is
+  refused until it names the allowed GitHub owners). Owner/coordinator
+  commands are never exposed, every value is validated against a per-field
+  grammar, no value may start with `-`, free text never becomes a flag, and
+  long text is staged in `0600` files that are removed after the call.
+- The child gets the bridge environment without `ORCA_BRIDGE_*` settings and
+  secret-looking variables, plus `ORCA_ORCH_DIR`, `ORCA_ORCH_RUNS_DIR`,
+  `ORCA_ORCH_COORDINATOR` (when configured), `ORCA_NODE` (the bridge's node)
+  and `ORCH_FROM`/`ORCH_REPLY_TO` (the bridge sender tab). Paths, secrets and
+  endpoints the toolkit needs are set by the configured command, usually a
+  small wrapper script.
+- `orch start` runs with `--json`, pins `ORCH_FROM`/`ORCH_REPLY_TO` to the
+  bridge sender and binds dispatch ownership, so its `worker_done` lands in
+  the bridge mailbox and `await`/`release` work. Tiers: `orch` = dispatch,
+  `memory` = status. `health` reports `hsOrch` (enabled actions, commands).
+- Clients with a tool schema cached from before `orch`/`memory` existed can
+  pass `args: ["<command>", "<params JSON>"]`.
+- Before `orch preflight`, a detached and clean `ORCA_BRIDGE_ORCH_DIR` tree
+  is checked out at `origin/main` (`orchDirRefresh` in the result); a branch,
+  local changes or a non-git dir are left alone.
+
+### Fixed
+
+- `orch start` records the validated `params.repo` as the sender repo hint,
+  so a new OAuth client no longer fails with `no_sender_terminal` when
+  `ORCA_BRIDGE_DEFAULT_REPO` is unset.
+- `orch ask {run}` and `memory sync-run {run}` pass the run file from
+  `ORCA_BRIDGE_ORCH_RUNS_DIR`. `orch start` workers are bound with
+  `workerIsolation:false`, so `release` no longer calls the seed helper and
+  fails with `credential_purge_failed`.
+- `await`: quoted markup in a `worker_done` (`<!-- … -->`, `<br />`,
+  `Map<K, V>`, `<sha>`) is no longer flagged as an unfilled template
+  placeholder (`fake_worker_done`); `<short status>` still is.
 
 ### Changed
 

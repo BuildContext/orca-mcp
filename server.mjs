@@ -76,6 +76,19 @@ import {
 } from './lib/cli-policy.mjs';
 import { createToolsetGate } from './lib/toolsets.mjs';
 import {
+  resolveHsOrchConfig,
+  buildHsOrchInvocation,
+  resolveHsOrchRequest,
+  refreshDetachedOrchDir,
+  senderRepoHintForOrch,
+  childEnv as hsOrchChildEnv,
+  buildHsOrchSpawn,
+  parseOrchStartJson,
+  clipOutput as clipHsOrchOutput,
+  hsOrchHealth,
+  HsOrchInputError,
+} from './lib/hs-orch.mjs';
+import {
   createRedeliveryStash,
   mailboxKey,
   hasMailboxDelivery,
@@ -113,6 +126,8 @@ import {
   buildActionPropertyDescription,
   buildArgsPropertyDescription,
   buildWaitMsPropertyDescription,
+  buildHsOrchCommandDescription,
+  buildHsOrchParamsDescription,
 } from './lib/coordinator-doctrine.mjs';
 import {
   versionGte,
@@ -467,6 +482,8 @@ const SENDER_PIN_STORE = path.join(os.homedir(), '.orca-bridge-sender-pins.json'
 // Override dir with ORCA_BRIDGE_AUDIT_DIR; default ~/.orca-bridge/audit.ndjson
 const AUDIT_DIR = (process.env.ORCA_BRIDGE_AUDIT_DIR || '').trim()
   || path.join(os.homedir(), '.orca-bridge');
+// Opt-in remote orchestrator actions (action=orch / action=memory, alias hs): lib/hs-orch.mjs.
+const HS_ORCH_CONFIG = resolveHsOrchConfig(process.env, { stateDir: AUDIT_DIR });
 // Allow `orca-mcp --version` / `-V` without requiring auth (install smoke checks).
 if (process.argv.includes('--version') || process.argv.includes('-V')) {
   process.stdout.write(`${VERSION}\n`);
@@ -2968,6 +2985,15 @@ const TOOLS = [
             'For health: when true, return full statusProbe/actionAnnotations/coordinator dump. ' +
             'Default false = compact (version, versionOk, statusProbe.ok, defaultRepo, next).',
         },
+        // orch / memory (opt-in remote orchestrator, lib/hs-orch.mjs)
+        command: {
+          type: 'string',
+          description: buildHsOrchCommandDescription(),
+        },
+        params: {
+          type: 'object',
+          description: buildHsOrchParamsDescription(),
+        },
       },
       required: [],
     },
@@ -3060,7 +3086,8 @@ async function healthPayload({ verbose = false } = {}) {
       workerUid: workerIsolationHealth(WORKER_ISOLATION),
     },
     hindsightTarget: HINDSIGHT_URL.href,
-    actions: ['health', 'dispatch', 'await', 'release', 'guide', 'check', 'cli'],
+    actions: ['health', 'dispatch', 'await', 'release', 'guide', 'check', 'cli', 'orch', 'memory'],
+    hsOrch: hsOrchHealth(HS_ORCH_CONFIG),
     toolsets: TOOLSET_GATE.snapshot(),
     actionAnnotations: ACTION_ANNOTATIONS,
     audit: {
@@ -3147,13 +3174,15 @@ async function callTool(name, args = {}) {
     else if (action === 'release' || action === 'release_worker') op = 'release';
     else if (action === 'guide' || action === 'coordinator') op = 'guide';
     else if (action === 'check' || action === 'orca_check') op = 'check';
+    else if (action === 'orch') op = 'orch';
+    else if (action === 'hs' || action === 'memory') op = 'hs';
     else if (action === 'cli' || action === '') {
       // default: raw CLI if args present, else health (so empty call still useful)
       if (Array.isArray(a.args) && a.args.length) op = 'cli';
       else if (!action) op = 'health';
       else op = 'cli';
     } else {
-      throw new Error(`unknown action "${a.action}". Use health|dispatch|await|release|guide|check|cli`);
+      throw new Error(`unknown action "${a.action}". Use health|dispatch|await|release|guide|check|cli|orch|memory`);
     }
   }
   // Capability toolset gate (after action resolve, before orch lock).
@@ -3168,7 +3197,7 @@ async function callTool(name, args = {}) {
 
   // Serialize orch mutations per client so parallel dispatch/await of the same
   // coordinator cannot rebind its own sender mid-flight (mechanism A′).
-  const needsOrchLock = op === 'dispatch' || op === 'await' || op === 'release' || op === 'check'
+  const needsOrchLock = op === 'dispatch' || op === 'await' || op === 'release' || op === 'check' || op === 'orch'
     || (op === 'cli' && Array.isArray(a.args) && a.args[0] === 'orchestration');
   if (needsOrchLock) {
     const clientKey = currentClientKey();
@@ -3420,11 +3449,180 @@ function currentCallerCancelled() {
   return requestContext.getStore()?.callerSignal?.aborted === true;
 }
 
+/** Commands that act on the bridge mailbox / Orca and so need the bridge sender as --from. */
+const HS_ORCH_SENDER_COMMANDS = new Set(['start', 'ask', 'pr-loop']);
+
+/** Run a child to completion; never through a shell. */
+function execCapture(file, args, { env, timeoutMs, cwd }) {
+  return new Promise((resolve) => {
+    execFileCb(file, args, {
+      env,
+      cwd,
+      timeout: timeoutMs,
+      maxBuffer: 8 * 1024 * 1024,
+      windowsHide: true,
+      encoding: 'utf8',
+    }, (err, stdout, stderr) => {
+      const code = err ? (typeof err.code === 'number' ? err.code : (err.killed ? 124 : 1)) : 0;
+      resolve({
+        code,
+        stdout: String(stdout || ''),
+        stderr: String(stderr || '') + (err && typeof err.code !== 'number' ? `\n${err.message}` : ''),
+        timedOut: Boolean(err?.killed),
+      });
+    });
+  });
+}
+
+/** Env for bridge-run git: the bridge's own env without its secrets, never prompting. */
+function childEnvForGit() {
+  return { ...hsOrchChildEnv(ORCA_CHILD_ENV || process.env), GIT_TERMINAL_PROMPT: '0' };
+}
+
+/**
+ * action=orch / action=memory (alias hs): run the operator-configured host
+ * command for a remote orchestrator (lib/hs-orch.mjs). Opt-in via
+ * ORCA_BRIDGE_ORCH_CMD / ORCA_BRIDGE_MEMORY_CMD.
+ */
+async function hsOrchCall(tool, a) {
+  const cfg = HS_ORCH_CONFIG;
+  const cmdVar = tool === 'orch' ? 'ORCA_BRIDGE_ORCH_CMD' : 'ORCA_BRIDGE_MEMORY_CMD';
+  const configured = cfg && cfg.enabled !== false && (tool === 'orch' ? cfg.orchCmd : cfg.memoryCmd);
+  if (!configured) {
+    return {
+      ok: false,
+      error: {
+        code: 'hs_orch_disabled',
+        message: cfg?.error || `action=${tool === 'orch' ? 'orch' : 'memory'} is off on this bridge: set ${cmdVar} to the absolute path of the host command and restart`,
+      },
+    };
+  }
+  const staged = [];
+  const cleanup = () => {
+    for (const f of staged) {
+      try { fs.rmSync(f, { force: true }); } catch { /* best effort */ }
+    }
+  };
+  const stage = (kind, text) => {
+    fs.mkdirSync(cfg.stageDir, { recursive: true, mode: 0o700 });
+    const f = path.join(cfg.stageDir, `${Date.now().toString(36)}-${randomBytes(6).toString('hex')}-${kind}.md`);
+    fs.writeFileSync(f, String(text), { mode: 0o600, flag: 'wx' });
+    staged.push(f);
+    return f;
+  };
+  let inv;
+  let req;
+  try {
+    req = resolveHsOrchRequest(a);
+    inv = buildHsOrchInvocation(tool, req.command, req.params, { stage, cfg });
+  } catch (e) {
+    cleanup();
+    if (e instanceof HsOrchInputError) return { ok: false, error: { code: e.code, message: e.message } };
+    throw e;
+  }
+  let senderHandle = null;
+  if (tool === 'orch' && HS_ORCH_SENDER_COMMANDS.has(inv.command)) {
+    // Like dispatch: a sender tab this call has to create goes into the worker's repo.
+    const repoHint = senderRepoHintForOrch(inv.command, req.params);
+    if (repoHint) noteSenderRepoHint(currentClientKey(), repoHint, 'repo');
+    try {
+      senderHandle = (await resolveSenderTerminal())?.handle || null;
+    } catch (e) {
+      if (e?.name === 'AbortError') { cleanup(); throw e; }
+      senderHandle = null;
+    }
+    if (!senderHandle) {
+      cleanup();
+      return {
+        ok: false,
+        error: {
+          code: 'no_sender_terminal',
+          message: 'bridge coordinator tab not resolved: worker_done and coordinator replies would have nowhere to land; nothing was run',
+        },
+        next: { action: 'health', detail: 'Check health.senderTerminal (set ORCA_BRIDGE_DEFAULT_REPO or ORCA_BRIDGE_SENDER_TERMINAL), then retry.' },
+      };
+    }
+  }
+  let orchDirRefresh;
+  if (tool === 'orch' && inv.command === 'preflight' && cfg.orchDir) {
+    const gitRun = (args, { timeoutMs = 30_000 } = {}) =>
+      execCapture('git', args, { env: childEnvForGit(), timeoutMs, cwd: cfg.orchDir });
+    try {
+      orchDirRefresh = await refreshDetachedOrchDir(cfg.orchDir, gitRun);
+    } catch (e) {
+      orchDirRefresh = { refreshed: false, reason: 'error', error: String(e?.message || e) };
+    }
+    log(`hs-orch preflight: orchDir refresh ${JSON.stringify(orchDirRefresh)}`);
+  }
+  const spec = buildHsOrchSpawn(inv, cfg, {
+    baseEnv: ORCA_CHILD_ENV || process.env,
+    nodePath: process.execPath,
+    senderHandle,
+  });
+  let run;
+  try {
+    if (!cfg.orchDir) fs.mkdirSync(cfg.cwd, { recursive: true, mode: 0o700 });
+    run = await execCapture(spec.file, spec.args, { env: spec.env, timeoutMs: inv.timeoutMs, cwd: cfg.cwd });
+  } finally {
+    cleanup();
+  }
+  const result = {
+    ok: run.code === 0,
+    tool,
+    command: inv.command,
+    exitCode: run.code,
+    timedOut: run.timedOut || undefined,
+    stdout: clipHsOrchOutput(run.stdout),
+    stderr: clipHsOrchOutput(run.stderr, 16_000),
+    sender: senderHandle || undefined,
+    orchDirRefresh,
+  };
+  if (tool === 'orch' && inv.command === 'start' && run.code === 0) {
+    const started = parseOrchStartJson(run.stdout);
+    if (started) {
+      const bind = await bindOwnedDispatch({
+        runId: started.runId || null,
+        dispatchId: started.dispatchId,
+        terminalHandle: started.terminalHandle || null,
+        taskId: started.taskId || null,
+        agent: started.agent || null,
+        name: typeof req.params?.name === 'string' ? req.params.name : null,
+        worktree: typeof req.params?.worktree === 'string' ? req.params.worktree : null,
+        // orch start launches through the host command: the bridge mints no worker capability and
+        // seeds no credentials, so release has nothing to purge (no sudo seed helper).
+        extra: { workerIsolation: false, workerCapabilityMinted: false },
+      });
+      result.dispatch = started;
+      result.ownership = bind?.ok === false ? { ok: false, reason: bind.reason || bind.error || 'refused' } : { ok: true };
+      result.next = started.runId
+        ? { action: 'await', detail: `await {runId:"${started.runId}", waitMs:45000} until worker_done, then release {dispatchId:"${started.dispatchId}"${started.terminalHandle ? `, terminalHandle:"${started.terminalHandle}"` : ''}}` }
+        : { action: 'check', detail: 'worker-start gave no runId: poll check {waitMs:45000} on the bridge mailbox for worker_done' };
+    } else {
+      result.warning = 'orch start succeeded but printed no dispatch JSON; ownership not bound — check stdout';
+    }
+  }
+  if (tool === 'orch' && inv.command === 'pr-loop' && run.code === 0) {
+    result.next = {
+      action: 'wait_for_pr',
+      detail: 'pr-loop runs detached on the host and records the merge outcome in the run file. Do not poll CI: watch the PR (GitHub activity) or read the run file later.',
+    };
+  }
+  if (tool === 'orch' && inv.command === 'ask' && run.code === 0) {
+    result.next = {
+      action: 'check',
+      detail: 'The coordinator answers into this bridge mailbox (orca orchestration send --to <sender>). Read it with check {waitMs:45000}; it does not wake you.',
+    };
+  }
+  return result;
+}
+
 async function callToolUnlocked(op, a) {
   if (op === 'health') return healthPayload({ verbose: a.verbose === true });
 
 
   if (op === 'guide') return coordinatorGuide();
+
+  if (op === 'orch' || op === 'hs') return hsOrchCall(op, a);
 
   if (op === 'dispatch') {
     return dispatchWorker({
