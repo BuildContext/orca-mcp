@@ -21,7 +21,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Tag already on the default branch tip (e.g. v0.3.0). Leave empty when triggered by push.'
+        description: 'Existing release tag to build and publish (e.g. v0.3.0); the run checks out this tag. Leave empty when triggered by push.'
         required: false
         type: string
 
@@ -39,6 +39,9 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          # A manual run builds the tag it names, not the branch it was started from.
+          ref: ${{ inputs.tag || github.ref }}
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -79,6 +82,9 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          # A manual run builds the tag it names, not the branch it was started from.
+          ref: ${{ inputs.tag || github.ref }}
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -108,7 +114,20 @@ jobs:
           fi
           echo "Publishing orca-mcp@$PKG from tag $TAG"
 
+      - name: Check whether this version is already on npm
+        id: published
+        run: |
+          set -euo pipefail
+          PKG="$(node -p 'require("./package.json").version')"
+          if npm view "orca-mcp@$PKG" version >/dev/null 2>&1; then
+            echo "::notice::orca-mcp@$PKG is already on npm; skipping publish (re-run for GHCR / GitHub Release)"
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Publish to npm with provenance
+        if: steps.published.outputs.exists != 'true'
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: npm publish --access public --provenance
@@ -125,6 +144,9 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          # A manual run builds the tag it names, not the branch it was started from.
+          ref: ${{ inputs.tag || github.ref }}
 
       - name: Resolve version
         id: ver
@@ -141,6 +163,14 @@ jobs:
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
+        with:
+          # Docker Hub refuses anonymous pulls from shared runners (429 / auth
+          # errors), so buildkit and the Dockerfile base images come from
+          # Google's public Docker Hub mirror.
+          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["mirror.gcr.io"]
 
       - name: Log in to GHCR
         uses: docker/login-action@v3
@@ -187,6 +217,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
+          # A manual run builds the tag it names, not the branch it was started from.
+          ref: ${{ inputs.tag || github.ref }}
           fetch-depth: 0
 
       - name: Resolve version
