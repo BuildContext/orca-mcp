@@ -338,8 +338,6 @@ Live `terminal list --json` (11 rows) row keys:
 After `applyOwnershipListRedaction(..., [])` every `preview` is gone. Titles remain:
 
 ```
-term_39b7ee45-…  orca@orca-server-1: ~/src/rahunok-rn
-term_4f8d8fb4-…  orca@orca-server-1: ~/src/rahunok-space
 term_216444a5-…  orca@orca-server-1: ~/src/orca-mcp
 …plus every NAS-248/249/250 worktree path in title and worktreePath
 ```
