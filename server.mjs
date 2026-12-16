@@ -79,6 +79,8 @@ import {
   resolveHsOrchConfig,
   buildHsOrchInvocation,
   resolveHsOrchRequest,
+  refreshDetachedOrchDir,
+  childEnv as hsOrchChildEnv,
   buildHsOrchSpawn,
   parseOrchStartJson,
   clipOutput as clipHsOrchOutput,
@@ -3475,6 +3477,11 @@ function execCapture(file, args, { env, timeoutMs, cwd }) {
  * action=orch / action=hs: run an orchestration-hindsight script on this host
  * for a remote orchestrator (lib/hs-orch.mjs). Opt-in via ORCA_BRIDGE_HS_DIR.
  */
+/** Env for bridge-run git: the bridge's own env without its secrets, never prompting. */
+function childEnvForGit() {
+  return { ...hsOrchChildEnv(ORCA_CHILD_ENV || process.env), GIT_TERMINAL_PROMPT: '0' };
+}
+
 async function hsOrchCall(tool, a) {
   const cfg = HS_ORCH_CONFIG;
   if (!cfg || cfg.enabled === false) {
@@ -3529,6 +3536,17 @@ async function hsOrchCall(tool, a) {
       };
     }
   }
+  let orchDirRefresh;
+  if (tool === 'orch' && inv.command === 'preflight') {
+    const gitRun = (args, { timeoutMs = 30_000 } = {}) =>
+      execCapture('git', args, { env: childEnvForGit(), timeoutMs, cwd: cfg.hsDir });
+    try {
+      orchDirRefresh = await refreshDetachedOrchDir(cfg.orchDir, gitRun);
+    } catch (e) {
+      orchDirRefresh = { refreshed: false, reason: 'error', error: String(e?.message || e) };
+    }
+    log(`hs-orch preflight: orchDir refresh ${JSON.stringify(orchDirRefresh)}`);
+  }
   const spec = buildHsOrchSpawn(inv, cfg, {
     baseEnv: ORCA_CHILD_ENV || process.env,
     nodePath: process.execPath,
@@ -3549,6 +3567,7 @@ async function hsOrchCall(tool, a) {
     stdout: clipHsOrchOutput(run.stdout),
     stderr: clipHsOrchOutput(run.stderr, 16_000),
     sender: senderHandle || undefined,
+    orchDirRefresh,
   };
   if (tool === 'orch' && inv.command === 'start' && run.code === 0) {
     const started = parseOrchStartJson(run.stdout);
