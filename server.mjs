@@ -80,6 +80,7 @@ import {
   buildHsOrchInvocation,
   resolveHsOrchRequest,
   refreshDetachedOrchDir,
+  senderRepoHintForOrch,
   childEnv as hsOrchChildEnv,
   buildHsOrchSpawn,
   parseOrchStartJson,
@@ -3518,6 +3519,9 @@ async function hsOrchCall(tool, a) {
   }
   let senderHandle = null;
   if (tool === 'orch' && HS_ORCH_SENDER_COMMANDS.has(inv.command)) {
+    // Like dispatch: a sender tab this call has to create goes into the worker's repo.
+    const repoHint = senderRepoHintForOrch(inv.command, req.params);
+    if (repoHint) noteSenderRepoHint(currentClientKey(), repoHint, 'repo');
     try {
       senderHandle = (await resolveSenderTerminal())?.handle || null;
     } catch (e) {
