@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### CI
+
+- Release workflow: Buildx pulls buildkit and the Dockerfile base images
+  through `mirror.gcr.io` (Docker Hub kept refusing anonymous pulls from the
+  runners, so the 0.3.7 GHCR image was not built). A manual run with
+  `tag: vX.Y.Z` now checks out that tag in every job, and the npm job skips
+  `npm publish` when the version is already on npm, so a failed GHCR or
+  GitHub Release step can be finished without a new version.
+
 ## 0.3.7 — 2026-12-17
 
 ### Added (remote orchestrator actions: `action=orch` / `action=memory`)
