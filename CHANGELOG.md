@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Docs
+
+- README install pins (npx, `claude mcp add`, global npm, GHCR) point at
+  0.3.7. The "checkout only" note is gone: `--doctor`, `--init-keychain`, the
+  Keychain store signer and the stdio hardening ship in `orca-mcp@0.3.7`.
+
 ## 0.3.7 — 2026-12-17
 
 ### Added (remote orchestrator actions: `action=orch` / `action=memory`)
