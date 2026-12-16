@@ -296,6 +296,8 @@ The bridge exposes a single MCP tool, `orca`, selected by `action`:
 | `await` | `dispatch` | Long-poll the inbox (≤ 45 s); an empty result or timeout means call again, not failure |
 | `release` | `dispatch` | Settle a worker (refuses coordinator handles and mismatched dispatch/handle pairs) |
 | `cli` | per argv | Guarded Orca CLI: read-only forms are `status`, `orchestration reply` and owned `terminal close` are `dispatch`, everything else is `admin` |
+| `orch` | `dispatch` | Opt-in: orchestrator commands of a host-side toolkit (`ORCA_BRIDGE_ORCH_CMD`), see [Remote orchestrator actions](#remote-orchestrator-actions-opt-in) |
+| `memory` (alias `hs`) | `status` | Opt-in: memory commands of a host-side toolkit (`ORCA_BRIDGE_MEMORY_CMD`) |
 
 ### Capability toolsets
 
@@ -307,6 +309,29 @@ node server.mjs --port 8787 --read-only       # observer: same as ORCA_BRIDGE_TO
 ```
 
 Settings are applied in this order: `--read-only` → `ORCA_BRIDGE_TOOLSETS` → default (all tiers). `ORCA_BRIDGE_CLI_ADMIN=1` adds `admin` unless `--read-only` is set. Separately, `action=cli` only accepts the exact argv forms on an allowlist (`ORCA_BRIDGE_CLI_HARDENING`, on by default); the `admin` tier unlocks the admin forms. A disabled tier returns a structured `toolset_denied` error that names the tier and how to enable it. The mapping is in [`lib/toolsets.mjs`](./lib/toolsets.mjs).
+
+### Remote orchestrator actions (opt-in)
+
+A coordinator that is not an Orca session (for example a cloud agent connected to this bridge) can drive an orchestration toolkit that lives on the bridge host. The bridge runs two executables you configure, with a fixed command set and a validated parameter grammar; it never turns these calls into `orca` argv.
+
+| Action | Command (env) | Commands exposed |
+| --- | --- | --- |
+| `orch` | `ORCA_BRIDGE_ORCH_CMD` | `preflight`, `plan-section`, `run-init`, `start`, `log`, `ask`, `pr-loop` |
+| `memory` (alias `hs`) | `ORCA_BRIDGE_MEMORY_CMD` | `brief`, `recall`, `sync-run` |
+
+Call shape: `{action:"orch", command:"start", params:{role:"worker", brief:"…", repo:"name:<repo>"}}`; clients with an old cached schema can send `args:["<command>", "<params JSON>"]`. The `params` grammar is in the tool schema; unknown keys are rejected, no value may start with `-`, free text is passed after `--` or through a `0600` file under `ORCA_BRIDGE_AUDIT_DIR/hs-orch/` that is removed after the call. Commands reserved for the owner or coordinator (`launch`, `handoff`, `owner-run`, `note`, `digest`, `apply`, `audit`, `eval`) are refused. Errors use the codes `hs_orch_disabled` and `hs_orch_bad_input`; `health.hsOrch` shows what is enabled.
+
+The child process gets the bridge environment without `ORCA_BRIDGE_*` settings and secret-looking names (`*TOKEN*`, `*SECRET*`, `*PASSWORD*`, `*API_KEY*`, …), plus:
+
+| Variable | Value |
+| --- | --- |
+| `ORCH_FROM`, `ORCH_REPLY_TO` | Bridge sender tab (`term_…`) for `start`, `ask`, `pr-loop`, so `worker_done` and replies land in the bridge mailbox |
+| `ORCA_ORCH_DIR` | `ORCA_BRIDGE_ORCH_DIR`, when set |
+| `ORCA_ORCH_RUNS_DIR` | `ORCA_BRIDGE_ORCH_RUNS_DIR`, when set |
+| `ORCA_ORCH_COORDINATOR` | `ORCA_BRIDGE_ORCH_COORDINATOR`, when set |
+| `ORCA_NODE` | The bridge's node binary (useful for a wrapper that starts a node script) |
+
+Anything else the toolkit needs (its install path, secrets, endpoints) belongs in the configured command, typically a short wrapper script outside this repo. The commands run without a shell, with `ORCA_BRIDGE_ORCH_DIR` (or the bridge state dir) as the working directory. `orch start` is bound to the caller like `dispatch`, so `await`/`release` work on it. `pr-loop` always runs detached and is refused until `ORCA_BRIDGE_ORCH_GH_OWNERS` lists the GitHub owners it may target.
 
 
 <!-- BEGIN GENERATED: coordinator-discipline -->
@@ -394,6 +419,12 @@ Ownership is enforced: a foreign handle fails with `handle_not_owned`.
 | `ORCA_BRIDGE_REDIRECT_ALLOW` | HTTP | Comma-separated allowed `redirect_uri` prefixes |
 | `PORT` | HTTP | Listen port (default `8787`; `--port` wins) |
 | `HINDSIGHT_URL` | HTTP | Hindsight proxy target (default `http://127.0.0.1:8888`) |
+| `ORCA_BRIDGE_ORCH_CMD` | both | Absolute path of the host command for `action=orch`; unset = off |
+| `ORCA_BRIDGE_MEMORY_CMD` | both | Absolute path of the host command for `action=memory` (alias `hs`); unset = off |
+| `ORCA_BRIDGE_ORCH_DIR` | both | Orchestration config tree: working dir of the commands; a detached, clean tree is moved to `origin/main` before `orch preflight` |
+| `ORCA_BRIDGE_ORCH_RUNS_DIR` | both | Directory of run files: `run` names resolve here for `orch ask` and `memory sync-run` (unset = bare name) |
+| `ORCA_BRIDGE_ORCH_COORDINATOR` | both | `orca_session_id:<id>` passed to the commands as `ORCA_ORCH_COORDINATOR` |
+| `ORCA_BRIDGE_ORCH_GH_OWNERS` | both | Comma-separated GitHub owners `orch pr-loop` may target; unset = `pr-loop` refused |
 
 Worker isolation on Linux (`ORCA_BRIDGE_WORKER_*`) is opt-in and set up by the installer; see the [worker uid runbook](./docs/runbooks/nas-255-worker-uid.md).
 
