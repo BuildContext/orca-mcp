@@ -78,6 +78,7 @@ import { createToolsetGate } from './lib/toolsets.mjs';
 import {
   resolveHsOrchConfig,
   buildHsOrchInvocation,
+  resolveHsOrchRequest,
   buildHsOrchSpawn,
   parseOrchStartJson,
   clipOutput as clipHsOrchOutput,
@@ -3499,8 +3500,10 @@ async function hsOrchCall(tool, a) {
     return f;
   };
   let inv;
+  let req;
   try {
-    inv = buildHsOrchInvocation(tool, a.command, a.params, { stage, cfg });
+    req = resolveHsOrchRequest(a);
+    inv = buildHsOrchInvocation(tool, req.command, req.params, { stage, cfg });
   } catch (e) {
     cleanup();
     if (e instanceof HsOrchInputError) return { ok: false, error: { code: e.code, message: e.message } };
@@ -3556,8 +3559,8 @@ async function hsOrchCall(tool, a) {
         terminalHandle: started.terminalHandle || null,
         taskId: started.taskId || null,
         agent: started.agent || null,
-        name: typeof a.params?.name === 'string' ? a.params.name : null,
-        worktree: typeof a.params?.worktree === 'string' ? a.params.worktree : null,
+        name: typeof req.params?.name === 'string' ? req.params.name : null,
+        worktree: typeof req.params?.worktree === 'string' ? req.params.worktree : null,
       });
       result.dispatch = started;
       result.ownership = bind?.ok === false ? { ok: false, reason: bind.reason || bind.error || 'refused' } : { ok: true };
