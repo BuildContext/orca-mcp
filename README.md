@@ -650,3 +650,4 @@ If you maintain Orca: this repo is a working reference for tool shapes, headless
 MIT, see [LICENSE](./LICENSE).
 
 Orca is a product of [Stably](https://github.com/stablyai/orca). This project is an independent community bridge, not affiliated with or endorsed by Stably.
+<!-- cloud-orch test 2026-12-16 -->
