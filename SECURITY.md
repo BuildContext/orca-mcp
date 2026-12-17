@@ -95,6 +95,6 @@ export ORCA_BRIDGE_TOOLSETS=status,dispatch   # drop raw admin cli
 # node server.mjs --port 8787 --read-only
 ```
 
-Always-on regardless of those knobs: forbidden unsupervised handoff via raw CLI, loopback HTTP bind (`127.0.0.1`), spawn of **only** the Orca binary via `execFile` (no shell), timing-safe master-token compare, and redacted append-only audit logging.
+HTTP listens on `127.0.0.1`. The bridge rejects unsupervised handoffs via `cli`, compares the master token in constant time and redacts common secrets in the audit log. The `cli` action runs Orca directly. Enabling `orch` or `memory` also permits calls to the executables you configure for those actions.
 
 Details: [docs/threat-model.md](./docs/threat-model.md), [README](./README.md#security-warning), [docs/design.md](./docs/design.md).

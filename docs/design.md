@@ -1,35 +1,8 @@
-# Bridge design rationale
+# Bridge design
 
-Why `orca-mcp` is shaped the way it is. Operational knowledge that used to live
-only as Russian comments in `server.mjs` lives here so new contributors can read
-it without spelunking the source. Short pointer comments in the code still
-point at the relevant section.
+Local clients start the bridge over stdio. Remote clients connect to a loopback HTTP listener through a TLS proxy. Both transports call the same handlers in `server.mjs` and use only Node.js built-ins.
 
-This is **not** a user guide (see [README.md](../README.md)) and **not** the
-coordinator playbook (see [COORDINATOR.md](../COORDINATOR.md) / `action=guide`).
-It is the *why* behind the hard edges.
-
----
-
-## What this is
-
-A minimal MCP server (Streamable HTTP, JSON-RPC 2.0) with **zero npm
-dependencies**. It runs next to Orca on the host, listens on loopback only, and
-is published outward through something like Tailscale Funnel. Hyperagent (and
-other MCP clients) register it as a custom remote MCP.
-
-Design constraints that do not move:
-
-- **Zero deps** — `node server.mjs` is the whole runtime.
-- **Spawn only the Orca binary** via `execFile` (no shell).
-- **Auth** is Bearer token, path prefix `/t/<token>/…`, or a valid MCP session.
-- **Bind 127.0.0.1 only** — TLS and exposure are the operator's problem
-  (Funnel / reverse proxy), never raw port-forward of the bridge.
-
-See the file header in `server.mjs` and the [README](../README.md) for env vars
-and launch.
-
----
+[Setup](../README.md) · [Deployment](./operations.md) · [Coordinator guide](../COORDINATOR.md) · [Threat model](./threat-model.md)
 
 ## Sender pinning
 
@@ -46,13 +19,11 @@ mutations. Early bridge versions either:
    **second** coordinator tab mid-wave and the next `task-create` fenced the
    first generation.
 
-### The ladder (0.2.11 → 0.2.13)
+### Keeping a run open
 
-| Version | Change |
-| --- | --- |
-| **0.2.11** | Per-OAuth-client durable sender terminal; orchestration mutations for one client are serialized through a per-client lock. |
-| **0.2.12** | **Pin-by-handle**: once a client has a handle, revalidate that handle; never create a sibling while the pin lives. Titles are best-effort only when there is no live pin. |
-| **0.2.13** | Persist pins in `~/.orca-bridge-sender-pins.json`. **Skip redundant `run-use`** when this pin is already bound to the same `runId` — `run-use` bumps `consumer_generation` and invalidates prior `deliveryId`s, which made `ack` fail with `consumer_fenced` even for a single coordinator. |
+The bridge serializes orchestration changes per OAuth client and pins each client to a terminal handle. A worker can change the tab title at any time. After a restart the bridge can recover the handle from the signed sender store.
+
+Calling `run-use` again for the same run increments `consumer_generation` and invalidates outstanding delivery IDs. Reusing the existing binding lets the coordinator acknowledge the previous delivery.
 
 ### Identity and isolation
 
@@ -60,7 +31,7 @@ mutations. Early bridge versions either:
   (`deriveClientKey` in `lib/orch-isolation.mjs`).
 - Each OAuth client gets its own sender title suffix so tabs are distinguishable.
 - `ORCA_BRIDGE_SENDER_SHARED=1` forces every client onto the env pin — **single-tenant
-  only**. Multi-coordinator deployments need **two OAuth tokens**, never the
+  only**. Multi-coordinator deployments need **a separate OAuth token per client**, never the
   shared flag.
 - `await` may return `foreign_messages`. Operators must neither release nor act
   on a foreign `dispatch_id`. `next.action` never targets another coordinator's
@@ -140,7 +111,7 @@ arrives. `worker-release` often returns `dispatch_not_found` — that is
 `workspace_session_unavailable` are treated as already gone. Passing the
 coordinator sender handle here would kill the pin — refused by
 `releaseRefusesCoordinator`. Isolated commits are bridge-uid named-path
-`commitNamedPaths` after a gitdir assert; uid 994 never commits.
+`commitNamedPaths` after a gitdir check. The worker account only edits files.
 
 ---
 
@@ -251,13 +222,9 @@ the auth mechanism itself. DCR (`/register`) accepts any public client.
 
 ## MCP tool surface
 
-Hyperagent custom MCP historically exports **one** tool name from this server
-(`mcp-orca__orca`). The whole control plane is multiplexed into the single tool
-`orca` via the `action` field. Multi-name `tools/list` does not help HA clients.
+Some clients expose only one tool. The bridge routes each `orca` call by its `action` field. Both transports share the [toolset checks](../lib/toolsets.mjs) and the default CLI allowlist.
 
-Primary actions: `health`, `dispatch`, `await`, `release`, `guide`, plus lower
-level `check` / `cli`. Capability tiers and the opt-in CLI allowlist are
-documented in the README (capability toolsets / CLI allowlist).
+`cli` passes arguments directly to the Orca executable. The optional `orch` and `memory` actions validate commands separately in [hs-orch.mjs](../lib/hs-orch.mjs) and run executables configured by the operator.
 
 ---
 
@@ -268,7 +235,7 @@ The bridge persists three things, all under the `HOME` of the account it runs as
 `~/.orca-bridge-sender-pins.json` (per-client sender pins) and `~/.orca-bridge/`
 (audit log). There is no server-side database; this *is* the durable state.
 
-### The failure mode (NAS-241)
+### When the state owner changes
 
 A cutover script ran a token-store migration **as root**. It wrote correctly —
 `mkstemp` + `chmod 0600` + `os.replace()` — but an atomic replace installs a *new
@@ -302,14 +269,14 @@ a first-class failure here, not as an operator mistake to document away.
 
    Note the one case that is *not* a bug: a plain `writeFileSync` over an existing file
    truncates the inode in place and leaves its owner alone, even under root. The damage
-   in NAS-241 came from the atomic replace, not from the write itself.
+   came from replacing the file atomically.
 2. **Boot-time inspection.** `stateOwnershipWarnings` classifies every state path
    (missing / ok / foreign owner / unreadable / unwritable / loose mode) and the server
    logs one `WARN:` per unhealthy path at startup, each naming the `chown` that fixes
    it.
 
 Neither guard can repair a rewrite performed behind the bridge's back while it is not
-running — that is what the README's Linux install rules are for: root installs the
+running — that is what the [Linux deployment instructions](./operations.md#linux) are for: root installs the
 code, the service account owns the state.
 
 ---
@@ -321,7 +288,7 @@ code, the service account owns the state.
 | `server.mjs` | HTTP/MCP server, dispatch/await/release, OAuth |
 | `lib/orch-isolation.mjs` | Pure multi-coordinator isolation helpers |
 | `lib/security-core.mjs` | Pure auth/CLI argv helpers (testable) |
-| `lib/cli-policy.mjs` | Opt-in `action=cli` allowlist |
+| `lib/cli-policy.mjs` | Default `action=cli` allowlist |
 | `lib/toolsets.mjs` | Capability tiers status/dispatch/admin |
 | `lib/state-ownership.mjs` | State-file ownership guards (root-safe writes, boot check) |
 | `COORDINATOR.md` | Operator discipline (also `action=guide`) |

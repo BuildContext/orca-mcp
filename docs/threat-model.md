@@ -1,32 +1,10 @@
 # Threat model
 
-Honest scope for **orca-mcp** (bridge version documented against `main` / 0.3.0-era code). This is not a compliance artifact and not a promise of safety. It states what the process can do, who we trust, what we mitigate today, and what we deliberately do **not**.
+[Report a vulnerability](../SECURITY.md) · [Security warning](../README.md#security-warning) · [Bridge design](./design.md)
 
-Companion docs: [SECURITY.md](../SECURITY.md) (reporting), [README security warning](../README.md#security-warning), [design rationale](./design.md).
-
-## One-line summary
-
-Anyone who can authenticate to the bridge can drive Orca **as the bridge OS user** — create worktrees, inject coding agents, and (under default config) send raw CLI including `terminal send`. The bridge is a **privileged remote control surface**, not a sandbox.
+Authenticated callers can start agents, create worktrees and interact with terminals under the bridge account. Only give access to clients you trust with that account.
 
 ## Trust boundaries
-
-```text
-                    ┌─────────────────────────────────────────┐
-  MCP client        │  Trust boundary: auth to bridge         │
-  (coordinator) ───►│  master token / OAuth token / path-token │
-                    │  / live MCP session (HTTP)               │
-                    └─────────────────┬───────────────────────┘
-                                      │
-                    ┌─────────────────▼───────────────────────┐
-                    │  orca-mcp process (host user privileges) │
-                    │  execFile(orca only) · audit log · pins  │
-                    └─────────────────┬───────────────────────┘
-                                      │
-                    ┌─────────────────▼───────────────────────┐
-                    │  Orca runtime · agent TUIs · worktrees   │
-                    │  host filesystem & network as that user  │
-                    └─────────────────────────────────────────┘
-```
 
 ### HTTP (Streamable HTTP, default)
 
@@ -85,7 +63,7 @@ Anyone who can authenticate to the bridge can drive Orca **as the bridge OS user
 
 **Vector:** Untrusted content in a worker or coordinator context eventually causes `action=cli` with dangerous argv (or tricks a model into calling admin surfaces).  
 **Impact:** Depends on toolsets + CLI hardening. Defaults enforce exact command forms; admin forms still require the admin toolset.  
-**Mitigations today:** Always-on reject of unsupervised `worktree create --agent/--prompt` handoff (`isForbiddenHandoffArgv`); supervised `dispatch` path only for agent start; default-on exact-form allowlist (NAS-254/227); tool annotations mark `cli`/`dispatch` destructive.  
+**Mitigations today:** Always-on reject of unsupervised `worktree create --agent/--prompt` handoff (`isForbiddenHandoffArgv`); default-on exact-form allowlist; tool annotations mark `cli`/`dispatch` destructive.
 **Not mitigated:** Model obedience. Injection that stays within allowlisted exact forms still runs those forms.
 
 ### T4 — Malicious MCP client / confused deputy
@@ -107,48 +85,45 @@ Anyone who can authenticate to the bridge can drive Orca **as the bridge OS user
 **Vector:** Authenticated caller (or inject-recovery path) sends keystrokes to a terminal handle that is not the intended worker — another user's tab, the coordinator tab, a production shell.  
 **Impact:** Command injection into an interactive session.  
 **Mitigations today:** `terminal send` is an **admin**-tier CLI prefix; release refuses coordinator handles (`releaseRefusesCoordinator`); multi-coord mailbox partitioning; doctrine tells coordinators to use worker handles from dispatch.  
-**Not mitigated:** Under default toolsets, admin is enabled — any authenticated caller may raw-CLI `terminal send` if they can name a handle. Handle confidentiality is weak (list/read surfaces exist on status tier).
+**Not mitigated:** The default toolsets include admin. Even an owned terminal can run sensitive commands under the host account.
 
-### T7 — Ecosystem MCP incident classes (context)
+### Optional host commands
 
-These are **not** bugs in orca-mcp's tree; they shape how operators should think about MCP edges:
-
-| Incident | Class | Lesson for this bridge |
-| --- | --- | --- |
-| [CVE-2025-6514](https://github.com/advisories/GHSA-6xpm-ggf7-wc3p) (mcp-remote) | Client-side RCE when connecting to a malicious remote MCP / OAuth metadata | Treat remote MCP endpoints as hostile; prefer HTTPS and trusted hosts; this bridge's HTTP side is a powerful server — do not expose it without auth path you understand |
-| [CVE-2025-49596](https://github.com/modelcontextprotocol/inspector/security/advisories/GHSA-7f8r-222p-6f5g) (MCP Inspector) | Unauthenticated local debug proxy → RCE | Local “dev” listeners that spawn tools are high value; this bridge binds HTTP to loopback and requires a token, but **stdio inherits the parent** — don't debug with production tokens in casual configs |
-
-MCP security guidance (official best practices and the above advisories) converges on: **least privilege for tokens, no ambient trust of tool output, don't expose debug control planes, assume prompts are adversarial.**
+Enabling `orch` or `memory` lets callers invoke an operator-selected executable. Review the program, its configuration and its working directory before enabling it. The bridge filters environment variables and validates arguments. The program still runs with the bridge account's privileges. Even the `status` tier can invoke `memory sync-run` when enabled.
 
 ## Mitigated today (code-backed)
 
 | Control | Default | Module / behavior |
 | --- | --- | --- |
 | Forbidden unsupervised handoff | **Always on** | `isForbiddenHandoffArgv` / cli-policy deny `forbidden_handoff` |
-| Spawn surface | **Always** Orca binary only | `execFile`, no shell |
+| CLI execution | Direct argument array to Orca | Optional host tools use their own command lists in `lib/hs-orch.mjs` |
 | HTTP bind | **Always** `127.0.0.1` | `server.listen(PORT, '127.0.0.1')` |
 | Master token compare | **Always** timing-safe | `tokenMatches` |
 | Audit log | **On** (dir configurable) | Redacted append-only NDJSON + MCP resources |
 | OAuth + PKCE (HTTP) | Available | Master token stays out of remote client settings when OAuth is used |
 | Per-OAuth-client sender isolation | On (unless shared pin) | `lib/orch-isolation.mjs` |
-| Dedicated worker uid (NAS-255) | **Opt-in** | `ORCA_BRIDGE_WORKER_ISOLATION=1` + `lib/worker-isolation.mjs` + deploy/linux wrappers; FS 0600 bridge-owned secrets |
-| Per-worktree ACL (NAS-259) | **On isolated dispatch** | Named + default `u:orca-worker:rwx` on that checkout only; parent `workspaces/` is never granted |
-| Gitdir pointer harden (NAS-266) | **On isolated dispatch** | `.git` must stay a regular `gitdir:` file; sticky 1775 + 0444 pointer so 994 cannot replace it |
-| Signed-store freshness (NAS-268) | **On** | Envelope v2 `{n,ts}`; signer-held monotonic `n`; stale MAC replay rejected |
-| Keychain store signer (macOS desktop) | **Opt-in** | `ORCA_BRIDGE_STORE_SIGNER=keychain`; HMAC key in an explicit Keychain (default login), in-process signing, seq file 0600. Seq counters are scoped by store directory and commit only after the envelope is written (fsynced); a failed commit is reported as `commit-incomplete`. Writers across processes are serialized by lock files that are reclaimed only when the holder is provably dead on this host: its pid is gone, or it recorded an earlier boot id (Linux `boot_id`, macOS `kern.bootsessionuuid`; never by age or wall clock). A reclaim guard left by a crashed reclaimer is never removed automatically; the lock wait fails naming it. A store that fails to verify is left untouched; merges add only the rows a call changed (rows from a failed write are retried with the next one), a durable row always wins, the running bridge adopts the durable owner on a conflict, releases are persisted, and a dispatch whose ownership could not be stored says so in its result. A missing seq file is first use; an unreadable or malformed one fails closed and is left untouched. Counters written before directory scoping stay readable and their floor is carried over to the scoped id once at startup. `migrate-store-signatures --dry-run` judges freshness without advancing any counter (Keychain signer). A locked or denied Keychain is reported as an error, never as "not found". **Same-uid only** — see below |
-| stdio cancel / concurrency | **On** | `notifications/cancelled` aborts `health` and non-consuming mailbox peeks, and kills their orca child. A consuming `await`/`check` that has started runs detached from cancel. Mail it took is kept in `<audit dir>/mailbox-redelivery.json` (0600 in a directory owned by the bridge uid and not group/world writable, otherwise in memory; shared across bridge processes; keyed by client, sender, run and effective `types`; entries expire and the file has a count and byte budget) when the request was cancelled, and on stdio also while the response is being written: the entry is claimed, retired once the response line was written and released for the next identical call (`redelivered: true`) if the write failed or the bridge exited. A call carrying an ack runs that ack live once and returns its outcome as `ack_result` next to the replayed batch. Over HTTP there is no write receipt, so only a cancelled call is kept. Sender discovery waits for its lock cancellably and runs detached only once it holds the lock. A request cancelled before it starts never starts its mutation. Mutations (`dispatch`, `release`, orchestration `cli`, sender resolution) that have started run to completion. Id-less requests are ignored, not run outside the limit. `ping` answered inline; active/queued calls bounded (`ORCA_BRIDGE_STDIO_MAX_ACTIVE` / `_MAX_QUEUED`); input is paused while too many responses wait to be written; orch mutations still serialized per client |
-| CLI exact-form allowlist | **On** (NAS-227); `0`/`false`/`off` = warn-only | `ORCA_BRIDGE_CLI_HARDENING` |
-| Capability toolsets | **Opt-in restrict** | `ORCA_BRIDGE_TOOLSETS`, `--read-only`; default = all tiers |
+| Dedicated worker uid | **Opt-in** | `ORCA_BRIDGE_WORKER_ISOLATION=1` + `lib/worker-isolation.mjs` + deploy/linux wrappers; FS 0600 bridge-owned secrets |
+| Per-worktree ACL | **On isolated dispatch** | Named + default `u:orca-worker:rwx` on that checkout only; parent `workspaces/` is never granted |
+| Gitdir pointer protection | **On isolated dispatch** | `.git` must stay a regular `gitdir:` file; sticky 1775 + 0444 pointer so the worker cannot replace it |
+| Signed-store freshness | **With signer** | Envelope v2 `{n,ts}`; signer-held monotonic `n`; stale MAC replay rejected |
+| Keychain signer on macOS | **Opt-in** | Uses a Keychain HMAC key and per-directory sequence counters. See [signed state](./operations.md#signed-state). |
+| stdio cancellation and concurrency | **On** | Bounds active and queued calls, cancels read-only probes and lets started mutations finish. |
+| CLI exact-form allowlist | **On** by default. `0`/`false`/`off` = warn-only | `ORCA_BRIDGE_CLI_HARDENING` |
+| Capability toolsets | **All enabled** | `ORCA_BRIDGE_TOOLSETS`, `--read-only` |
 
-## Explicitly NOT mitigated
+### State and delivery guarantees
+
+- A Keychain signer commits its sequence counter after writing the signed envelope. Failed commits report `commit-incomplete`. Malformed counters and invalid signatures prevent writes. Concurrent writers merge changed rows under a file lock and preserve existing ownership on conflict.
+- A consuming `await` or `check` finishes once started. The bridge can replay a cancelled delivery on the next identical call, including after a failed stdio write. Mail is keyed by client, sender, run and message types. The store has expiry and size limits and falls back to memory when the directory is unsafe.
+- A cancelled `health` or non-consuming peek can stop its Orca process. Started mutations continue. Check the result before retrying a dispatch.
+
+## Limits
 
 - **No OS sandbox** (no container, seccomp, or FS jail imposed by the bridge)
-- **Per-dispatch worker uid** — still unshipped (`perDispatchUid: false`). Worker-to-worker isolation is **ACL-narrowed** (per-worktree grant at dispatch), not uid-split. Sibling workers that can guess another checkout path may still reach it if that tree's ACL remains. See [runbooks/nas-255-worker-uid.md](./runbooks/nas-255-worker-uid.md).
-- **Hostile file content committed as 997** — 994 writes the checkout; the bridge commits named paths after a gitdir assert. Bodies are not sanitized.
+- **Shared worker account.** [Linux isolation](./runbooks/nas-255-worker-uid.md) separates workers from the bridge. Workers share one UID and can read each other's capability files and any accessible checkout. Review file contents before committing named paths.
 - **Keychain signer vs. same-uid processes** — `ORCA_BRIDGE_STORE_SIGNER=keychain` is not a separate-uid boundary. Any process running as the same macOS user can read the Keychain item with `security find-generic-password` (or rewrite the seq file) and forge or roll back pin/ownership stores. It only stops blind edits/rollback by tools that do not know about the item. Workers that run as the desktop user are therefore trusted at the store layer; use the socket signer under a dedicated uid where that matters. `--init-keychain` passes the new key on `security`'s argv for that one short process (visible to same-uid `ps`).
 - **Socket signer seq ordering** — the socket (daemon) signer advances its counter before the store file is written, and its seq ids are not scoped by directory (kept for compatibility with existing daemon state). A crash between the two can leave a store one step behind the daemon, which then reads as stale and is left untouched until it is re-signed.
-- **Shared worker credentials outlive the last worker** — with worker isolation, a `release` that closes the worker's tab only requests removal of that dispatch's capability file, and a token the worker already read stays valid until it expires. A released dispatch leaves a tombstone in `/run/orca-mcp/worker-caps/released/`, so a staged leftover of it is never installed again (tombstones are cleared on reboot, like the capabilities). The removal follows the close attempt: if the close fails, release returns `ok: false` and records `release_failed` while the tab may still be open, so the caller should retry the close. The shared provider credential seeded for the worker uid stays until an operator runs the seed helper's `purge` with no workers running. Automatic cleanup was removed because a release cannot prove no other worker still needs it; a safe version is planned separately.
-- **Workers share one uid** — every worker's capability file is owned by `orca-worker` (994), so one worker can read another's file. Each worker uses its own file (there is no shared default any more), but isolation is between the bridge and the workers, not between workers. The model assumes no untrusted local processes on the host.
+- **Shared worker credentials outlive the last worker** — with worker isolation, a `release` that closes the worker's tab only requests removal of that dispatch's capability file, and a token the worker already read stays valid until it expires. A released dispatch leaves a tombstone in `/run/orca-mcp/worker-caps/released/`, so a staged leftover of it is never installed again (tombstones are cleared on reboot, like the capabilities). The removal follows the close attempt: if the close fails, release returns `ok: false` and records `release_failed` while the tab may still be open, so the caller should retry the close. The shared provider credential seeded for the worker uid stays until an operator runs the seed helper's `purge` with no workers running. A release cannot prove that all other workers are done.
 - **Raw `cli orchestration check` is not stashed** — only the `await` and `check` ops keep mail. A raw `action=cli` `orchestration check` that consumes mail runs to completion after a cancel, but its result is dropped and the mail is not redelivered. Use the `check` op when a cancel is possible.
 - **HTTP has no write receipt** — over HTTP a batch is kept only when the request was cancelled; a response lost in transit after that is not redelivered.
 - **Locks on platforms without a boot id** (Windows) — a lock is reclaimed by pid only, so a pid reused after a reboot can keep a stale lock until it is removed by hand.
@@ -158,7 +133,6 @@ MCP security guidance (official best practices and the above advisories) converg
 - **No per-caller authorization** beyond “has a valid token/session”
 - **No guarantee** that agent-driven file writes, network calls, or git pushes are blocked
 - **No multi-tenant hard isolation** on shared master path-token or `ORCA_BRIDGE_SENDER_SHARED=1`
-- **No prevention** of authenticated `terminal send` to an arbitrary handle when admin is enabled
 - **No formal verification** that redaction catches every secret shape
 
 ## Recommended posture by deploy
@@ -175,7 +149,7 @@ MCP security guidance (official best practices and the above advisories) converg
 | Path | Role |
 | --- | --- |
 | `lib/security-core.mjs` | Handoff gate, `tokenMatches`, `authenticateRequest`, argv builders |
-| `lib/cli-policy.mjs` | Opt-in allowlist; permissive default + warnings |
+| `lib/cli-policy.mjs` | Default allowlist and ownership checks |
 | `lib/toolsets.mjs` | status / dispatch / admin tiers |
 | `lib/audit.mjs` | Redaction + append-only log + annotations |
 | `lib/orch-isolation.mjs` | Multi-coordinator pins, mailbox partition, release guard |
