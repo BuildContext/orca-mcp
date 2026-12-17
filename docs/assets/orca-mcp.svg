@@ -1,0 +1,74 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 304" width="1200" height="304" role="img" aria-labelledby="title desc">
+  <title id="title">orca-mcp</title>
+  <desc id="desc">An orca breaches in front of the setting sun. Lines of Git history branch and merge in the waves.</desc>
+  <defs>
+    <linearGradient id="sky" x2="0" y2="1">
+      <stop stop-color="#0b1734"/><stop offset="1" stop-color="#155579"/>
+    </linearGradient>
+    <radialGradient id="dusk" cx=".78" cy=".74" r=".55" gradientTransform="translate(0 -1.11) scale(1 2.5)">
+      <stop stop-color="#ffa782"/><stop offset=".45" stop-color="#967aa6"/><stop offset="1" stop-color="#303570" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="sun" x2="0" y2="1">
+      <stop stop-color="#fff9c4"/><stop offset="1" stop-color="#ff846d"/>
+    </linearGradient>
+    <linearGradient id="back" x2=".42" y2="1">
+      <stop stop-color="#38577b"/><stop offset=".45" stop-color="#09132c"/><stop offset="1" stop-color="#09142b"/>
+    </linearGradient>
+    <linearGradient id="belly" x2=".4" y2="1">
+      <stop stop-color="#fff8e5"/><stop offset="1" stop-color="#65c4d9"/>
+    </linearGradient>
+    <linearGradient id="tide">
+      <stop stop-color="#285776"/><stop offset=".65" stop-color="#5ef1e1"/><stop offset="1" stop-color="#4489ad"/>
+    </linearGradient>
+    <clipPath id="frame"><rect width="1200" height="304" rx="18"/></clipPath>
+    <path id="star" d="M0-7Q.6-.6 6 0Q.6.6 0 7Q-.6.6-6 0Q-.6-.6 0-7" fill="#ffedce"/>
+    <g id="node" stroke="#84f5e4" stroke-width="3" fill="#0d2543"><circle r="6"/></g>
+  </defs>
+  <g clip-path="url(#frame)">
+    <path fill="url(#sky)" d="M0 0H1200V304H0z"/>
+    <path fill="url(#dusk)" d="M0 0H1200V304H0z"/>
+    <circle cx="931" cy="164" r="123" fill="url(#sun)"/>
+    <g fill="#c7ebff">
+      <circle cx="60" cy="42" r="1.5"/><circle cx="214" cy="57" r="1"/><circle cx="369" cy="31" r="1.6"/>
+      <circle cx="485" cy="77" r="1"/><circle cx="592" cy="32" r="1"/><circle cx="695" cy="76" r="1.5"/>
+      <circle cx="775" cy="33" r="1.5"/><circle cx="601" cy="159" r="1.7"/><circle cx="1051" cy="47" r="1"/>
+      <circle cx="1178" cy="74" r="1.6"/><circle cx="1126" cy="131" r="1.2"/><circle cx="544" cy="120" r="1"/>
+    </g>
+    <use href="#star" x="536" y="48"/><use href="#star" x="632" y="109"/><use href="#star" x="1107" y="65"/>
+    <path fill="#ffc6a4" opacity=".65" d="M1030 151h170v4h-170zM732 129h129v3H732zM1005 165h119v2h-119z"/>
+    <path fill="#374472" d="M517 221l100-34 17 3 52-20 97 34 108 17 165-41 22 5 73-23 49 13v75H517z"/>
+    <path fill="#182e54" d="M365 250l243-46 44 7 56-17 106 34 176-2 100-19 22-11 30 2 58-17v72H365z"/>
+    <!-- The far flipper, back and dorsal fin -->
+    <path fill="#122341" d="M906 169q-1 35 50 50 30 9 22-4l-38-46z"/>
+    <path fill="url(#back)" d="M675 250Q713 180 779 139C796 128 785 80 774 52Q771 44 783 49
+      Q830 69 851 106C908 85 978 76 1023 95Q1058 109 1068 135Q1074 153 1045 162
+      C996 176 942 173 883 180Q783 191 735 253Z"/>
+    <path fill="#5985a2" d="M701 211Q735 164 780 138Q799 126 777 53Q793 77 800 117Q805 131 789 138Q748 157 701 211"/>
+    <path fill="#ffdcb2" d="M851 106C908 84 978 75 1023 94Q1054 108 1064 128C1027 80 923 89 851 106"/>
+    <!-- Eye patch, chin and saddle -->
+    <path fill="#fffbed" d="M943 134C959 113 986 111 1001 119Q1007 124 993 128Q956 144 943 134"/>
+    <circle cx="1014" cy="134" r="3" fill="#adcddd"/><circle cx="1015" cy="133" r="1.4" fill="#fff"/>
+    <path fill="url(#belly)" d="M1068 145C1042 158 1022 145 1001 152C975 163 931 143 901 158
+      C860 179 804 177 770 207Q803 169 776 180Q796 156 824 165Q853 175 885 161
+      Q922 143 952 149Q995 152 1002 147C1021 143 1046 155 1068 145"/>
+    <path fill="url(#belly)" d="M1068 145Q1061 165 1000 170Q908 176 873 182Q794 195 737 248L720 251Q762 200 801 186L906 156Q935 148 980 154C1017 145 1039 161 1068 145"/>
+    <path fill="#0a1730" d="M889 149C889 168 855 191 852 211Q850 224 870 221Q928 213 936 160L925 147z"/>
+    <path fill="#244163" d="M897 153Q895 173 862 202Q888 190 897 153"/>
+    <!-- Spray and waves -->
+    <path fill="#70e6df" d="M627 247q58 4 8-32 34 6 46 21-10-28-35-38 32 3 46 28l-3-22 16 28q18-18 48-17l-19 13q33-12 58-3-21 2-32 17z"/>
+    <g fill="#adfff3">
+      <circle cx="640" cy="192" r="3"/><circle cx="674" cy="192" r="5"/><circle cx="615" cy="210" r="3"/>
+      <circle cx="661" cy="177" r="2"/><circle cx="787" cy="209" r="3"/><circle cx="805" cy="214" r="2"/>
+    </g>
+    <path fill="#197392" d="M0 255Q182 218 349 245T626 242T848 236T1082 232T1200 214V304H0z"/>
+    <path fill="#0b1b36" d="M0 250Q148 229 341 248T652 245Q723 227 814 242T1045 246T1200 225V304H0z"/>
+    <g stroke="url(#tide)" stroke-width="3" fill="none">
+      <path d="M-10 259H250Q284 259 307 275T364 291H471Q502 291 525 275T583 259H1210"/>
+      <path d="M-10 259H1210M661 259Q691 259 709 274T755 289H895Q925 289 943 274T990 259"/>
+    </g>
+    <use href="#node" x="231" y="259"/><use href="#node" x="415" y="291"/><use href="#node" x="610" y="259"/>
+    <use href="#node" x="825" y="289"/><use href="#node" x="1017" y="259"/>
+    <text x="62" y="147" font-family="Helvetica Neue,Arial,sans-serif" font-weight="bold" font-size="106" letter-spacing="-3" fill="#f7fbff">orca<tspan fill="#70ecdf">-</tspan>mcp</text>
+    <text x="68" y="197" font-family="Helvetica Neue,Arial,sans-serif" font-size="30" fill="#cef2fa">Run coding agents in Orca over MCP</text>
+  </g>
+</svg>

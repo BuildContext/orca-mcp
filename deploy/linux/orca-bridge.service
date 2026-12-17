@@ -9,7 +9,7 @@ StartLimitBurst=5
 Type=simple
 # Dedicated service account. Every user-ish setting below must agree with these
 # two lines: the bridge's state (OAuth tokens, sender pins, audit log) is written
-# into this account's HOME and must stay owned by it. See README § Linux.
+# into this account's HOME and must stay owned by it. See docs/operations.md#linux.
 User=orca
 Group=orca
 # Members of orca-bridge-signer may open the store-signer socket (0660).
