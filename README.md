@@ -91,9 +91,7 @@ printf '%s\n' \
 
 From there, add it to your MCP host ([Install](#install)) and call the `orca` tool with `{"action":"health"}`.
 
-The published package is also available: `npx -y orca-mcp@0.3.6 --stdio`. Pin the version.
-
-> **Checkout only for now.** `--doctor`, `--init-keychain`, the Keychain store signer (`ORCA_BRIDGE_STORE_SIGNER=keychain`) and the stdio hardening (progress, cancellation, concurrency limits) are **not** in the published `orca-mcp@0.3.6`. Use a checkout of `main` until the next release ships them.
+The published package is also available: `npx -y orca-mcp@0.3.7 --stdio`. Pin the version.
 
 ---
 
@@ -179,7 +177,7 @@ Generic config (checkout):
 }
 ```
 
-To use the published package, replace `command`/`args` with `"npx"` and `["-y", "orca-mcp@0.3.6", "--stdio"]`.
+To use the published package, replace `command`/`args` with `"npx"` and `["-y", "orca-mcp@0.3.7", "--stdio"]`.
 
 <details>
 <summary><b>Claude Code</b></summary>
@@ -187,7 +185,7 @@ To use the published package, replace `command`/`args` with `"npx"` and `["-y", 
 ```bash
 claude mcp add orca --env ORCA_BRIDGE_TOKEN=… -- node /absolute/path/to/orca-mcp/server.mjs --stdio
 # published package:
-claude mcp add orca --env ORCA_BRIDGE_TOKEN=… -- npx -y orca-mcp@0.3.6 --stdio
+claude mcp add orca --env ORCA_BRIDGE_TOKEN=… -- npx -y orca-mcp@0.3.7 --stdio
 ```
 
 </details>
@@ -230,16 +228,16 @@ Cascade → MCP servers → add a stdio server with the generic config's `comman
 The image runs as non-root UID 1001, contains no secrets, and the same entrypoint supports HTTP and stdio.
 
 ```bash
-docker pull ghcr.io/buildcontext/orca-mcp:0.3.6
+docker pull ghcr.io/buildcontext/orca-mcp:0.3.7
 
 # stdio (the MCP host starts the container)
 docker run --rm -i -e ORCA_BRIDGE_TOKEN -e ORCA_CLI_COMMAND=orca \
-  ghcr.io/buildcontext/orca-mcp:0.3.6 --stdio
+  ghcr.io/buildcontext/orca-mcp:0.3.7 --stdio
 
 # HTTP on loopback (publish it yourself via Funnel / reverse proxy)
 docker run --rm -e ORCA_BRIDGE_TOKEN \
   -e ORCA_BRIDGE_PUBLIC_ORIGIN=https://your-host.example.ts.net \
-  -p 127.0.0.1:8787:8787 ghcr.io/buildcontext/orca-mcp:0.3.6
+  -p 127.0.0.1:8787:8787 ghcr.io/buildcontext/orca-mcp:0.3.7
 ```
 
 Each GitHub Release lists the image digest; prefer pinning by digest in production. MCP Registry metadata is in [`server.json`](./server.json) (`io.github.buildcontext/orca-mcp`).
@@ -249,7 +247,7 @@ Each GitHub Release lists the image digest; prefer pinning by digest in producti
 ```bash
 export ORCA_BRIDGE_TOKEN="$(openssl rand -hex 32)"                    # save it somewhere safe
 export ORCA_BRIDGE_PUBLIC_ORIGIN="https://your-host.example.ts.net"   # needed for OAuth URLs
-node server.mjs --port 8787          # or: npx -y orca-mcp@0.3.6 --port 8787
+node server.mjs --port 8787          # or: npx -y orca-mcp@0.3.7 --port 8787
 ```
 
 The server binds **127.0.0.1 only**. Publish it yourself and terminate TLS there, for example:
@@ -522,7 +520,7 @@ stay outside `/home`** — a checkout under `/home/...` fails with
 **B. Global npm install** (root-owned binary, shared across accounts):
 
 ```bash
-sudo npm i -g orca-mcp@0.3.6     # → /usr/lib/node_modules/orca-mcp, root:root
+sudo npm i -g orca-mcp@0.3.7     # → /usr/lib/node_modules/orca-mcp, root:root
 sudo -u orca orca-mcp --version  # prove the service account can execute it
 ```
 

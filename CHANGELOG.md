@@ -11,6 +11,12 @@
   `npm publish` when the version is already on npm, so a failed GHCR or
   GitHub Release step can be finished without a new version.
 
+### Docs
+
+- README install pins (npx, `claude mcp add`, global npm, GHCR) point at
+  0.3.7. The "checkout only" note is gone: `--doctor`, `--init-keychain`, the
+  Keychain store signer and the stdio hardening ship in `orca-mcp@0.3.7`.
+
 ## 0.3.7 — 2026-12-17
 
 ### Added (remote orchestrator actions: `action=orch` / `action=memory`)
