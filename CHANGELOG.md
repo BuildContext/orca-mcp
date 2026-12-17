@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.3.8 — 2026-12-17
+
 ### CI
 
 - Release workflow: Buildx pulls buildkit and the Dockerfile base images
@@ -13,9 +15,14 @@
 
 ### Docs
 
-- README install pins (npx, `claude mcp add`, global npm, GHCR) point at
-  0.3.7. The "checkout only" note is gone: `--doctor`, `--init-keychain`, the
-  Keychain store signer and the stdio hardening ship in `orca-mcp@0.3.7`.
+- Rebuilt the README for GitHub and npm with a new banner, client setup,
+  a connection check and a walkthrough of dispatch, await and release.
+- Moved installation details and configuration into the
+  [operations guide](https://github.com/BuildContext/orca-mcp/blob/main/docs/operations.md).
+  Updated the security and worker isolation guides and removed historical
+  research reports from the repository and the published package.
+- Updated installation examples and the MCP manifest to 0.3.8.
+  The bridge's runtime behavior is unchanged.
 
 ## 0.3.7 — 2026-12-17
 
