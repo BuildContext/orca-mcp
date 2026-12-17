@@ -5,7 +5,7 @@
 [![npm version](https://img.shields.io/npm/v/orca-mcp?color=087f75&label=npm)](https://www.npmjs.com/package/orca-mcp)
 [![Node.js 18 or later](https://img.shields.io/node/v/orca-mcp?color=087f75&label=Node.js)](https://github.com/BuildContext/orca-mcp/blob/main/package.json)
 [![CI](https://github.com/BuildContext/orca-mcp/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/BuildContext/orca-mcp/actions/workflows/ci.yml)
-[![MIT license](https://img.shields.io/badge/license-MIT-41649a)](https://github.com/BuildContext/orca-mcp/blob/main/LICENSE)
+[![MIT license](https://img.shields.io/badge/license-MIT-blue?color=41649a)](https://github.com/BuildContext/orca-mcp/blob/main/LICENSE)
 
 [Quick start](#quick-start) · [Run a worker](#run-a-worker) · [Tools](#tools) · [Remote access](#remote-access) · [Configuration](https://github.com/BuildContext/orca-mcp/blob/main/docs/operations.md) · [Security](#security-warning)
 
