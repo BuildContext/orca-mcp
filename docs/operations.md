@@ -32,6 +32,7 @@ Keep settings in the client environment or a private service file. [The example 
 | `ORCA_BRIDGE_MAX_OUTPUT_CHARS` | both | Tail of CLI output kept in results (2000–30000, default 30000) |
 | `ORCA_BRIDGE_DEBUG` | both | `0` mutes the access log (stderr in stdio, stdout in HTTP) |
 | `ORCA_BRIDGE_AUDIT_DIR` | both | Audit log directory (default `~/.orca-bridge/`) |
+| `ORCA_BRIDGE_TOMBSTONE_DAYS` | both | [Released dispatch retention](#released-dispatch-retention) in whole days (default 30, 0 keeps tombstones indefinitely) |
 | `ORCA_BRIDGE_STORE_SIGNER` | both | `keychain` (macOS) signs pin/ownership stores with an HMAC key in the Keychain. Run `--init-keychain` once. A socket signer (`ORCA_BRIDGE_STORE_SIGNER_SOCKET`) wins if both are set |
 | `ORCA_BRIDGE_KEYCHAIN_PATH` / `_SERVICE` / `_ACCOUNT` | both | Defaults to the login Keychain, `orca-mcp-store-signer` and the current user |
 | `ORCA_BRIDGE_STORE_SIGNER_SEQ` | both | Sequence counter file for the Keychain signer (default `~/Library/Application Support/orca-mcp/store-seq.json`) |
@@ -123,6 +124,26 @@ sudo journalctl -u orca-bridge.service -n 50
 **Upgrades.** Update the checkout and units, reload systemd and restart the updated services. Keep `User`, `Group` and `HOME` consistent. Run the bridge and migrations under the service account. A global npm install can supply the bridge executable, but the signer unit still needs its own script and working directory.
 
 **Repeated OAuth prompts after restart.** Check the journal for `EACCES` or ownership warnings. The bridge user must own `~/.orca-bridge-tokens.json`, `~/.orca-bridge-sender-pins.json` (mode `600`) and `~/.orca-bridge/` (mode `700`). Correct the affected paths before restarting. A root-owned token store can leave new tokens in memory only.
+
+## Released dispatch retention
+
+After a successful release, the signed `dispatch-ownership.json` file keeps a
+tombstone with the dispatch, owner, terminal, run and task IDs, release status
+and original `releasedAt`. The next ownership write at or after 30 days
+removes it. An idle bridge does no scheduled cleanup. The same policy covers
+older releases. Completion alone, a failed release or a missing or unrecognized
+release time never triggers expiry.
+
+Set `ORCA_BRIDGE_TOMBSTONE_DAYS` to a whole number of 24-hour days.
+Zero keeps compact records indefinitely. An invalid value logs a warning
+and disables expiry. This setting does not close workers or prune audit logs.
+
+**Upgrade all processes sharing the file together.** Drain pending writes
+and stop old versions first. Use the same setting everywhere. Older writers
+can discard the counter that prevents delayed writes from restoring expired
+records. Never roll back the signed file. If a concurrent prune invalidates
+a new binding, inspect the running worker before taking further action.
+Do not dispatch the same job again.
 
 ## Signed state
 

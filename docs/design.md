@@ -235,6 +235,17 @@ The bridge persists three things, all under the `HOME` of the account it runs as
 `~/.orca-bridge-sender-pins.json` (per-client sender pins) and `~/.orca-bridge/`
 (audit log). There is no server-side database; this *is* the durable state.
 
+### Released dispatch ownership
+
+The bridge merges ownership changes before compacting and pruning in the same
+signed file transaction. A retry first encounters any existing tombstone.
+If a previous transaction already removed it, a single signed `pruneGeneration`
+counter protects the now absent ID. A new binding observes this counter before
+queueing. Retries retain that observation. Every transaction that removes one
+or more tombstones increments the counter once. A stale writer may still update
+a matching live binding, but cannot insert an absent ID. This can also reject
+an unrelated concurrent insert. The caller receives an ownership warning.
+
 ### When the state owner changes
 
 A cutover script ran a token-store migration **as root**. It wrote correctly —
