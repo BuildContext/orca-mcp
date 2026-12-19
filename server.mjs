@@ -171,7 +171,10 @@ import {
   listOwnedTerminalHandles,
   applyOwnershipListRedaction,
   mergeOwnershipBindings,
+  retainedFields,
 } from './lib/state-ownership.mjs';
+import { createTurnStore } from './lib/retained-state.mjs';
+import { createRetainedWorkers } from './lib/retained-worker.mjs';
 import {
   readSignedJsonFile,
   updateSignedJsonFile,
@@ -207,7 +210,7 @@ import {
   getArgFlag,
 } from './lib/worker-orch-relay.mjs';
 import { looksLikeAgentTui } from './lib/agent-tui.mjs';
-import { summarizeMessages, nextStepForAwait, REJECTED_WORKER_DONE } from './lib/await-summary.mjs';
+import { retainedMessages, summarizeMessages, nextStepForAwait, REJECTED_WORKER_DONE } from './lib/await-summary.mjs';
 import {
   planAwaitBindAndAck,
   decideStaleAckAction,
@@ -306,16 +309,15 @@ const CLI_POLICY = createCliPolicy({
       ...warning,
     }));
   },
-  ownershipCheck: (ctx) => resolveTerminalHandleOwnership(
-    ctx.handle,
-    currentClientKey(),
-    {
-      dispatchRegistry,
-      clientOwnership,
-      senderCaches,
-      coordinatorHandles,
-    },
-  ),
+  ownershipCheck: (ctx) => {
+    if (ctx.matched_prefix?.join(' ') === 'terminal close' &&
+        dispatchRegistry.list().some(r => r.keepOpen && r.terminalHandle === String(ctx.handle || '').trim())) {
+      return { status: 'foreign', reason: 'Retained terminals require release by latest dispatch id.' };
+    }
+    return resolveTerminalHandleOwnership(
+      ctx.handle, currentClientKey(), { dispatchRegistry, clientOwnership, senderCaches, coordinatorHandles },
+    );
+  },
   dispatchOwnershipCheck: (ctx) => resolveDispatchOwnership(
     ctx.dispatchId,
     currentClientKey(),
@@ -780,6 +782,8 @@ async function loadPersistedOwnership() {
         dispatchedAt: b.dispatchedAt || null,
         lastActivityAt: b.lastActivityAt || b.dispatchedAt || null,
         source: 'persisted',
+        ...retainedFields(b),
+        ...(b.releasedAt ? { releasedAt: b.releasedAt } : {}),
         ...(b.workerIsolation === true || b.workerIsolation === false
           ? { workerIsolation: b.workerIsolation }
           : {}),
@@ -917,6 +921,17 @@ function withWorkerContract(spec) {
 }
 
 
+const turnStore = createTurnStore(mutate => {
+  const signer = signerFor(OWNERSHIP_STORE);
+  if (!signer) return { ok: false };
+  return updateSignedJsonFile(OWNERSHIP_STORE, signer, mutate);
+});
+const retained = createRetainedWorkers({
+  store: turnStore, runJson, bind: bindOwnedDispatch, withContract: withWorkerContract,
+  ready: ensureRuntimeReady, timeoutMs: WORKER_START_TIMEOUT_MS,
+  sender: () => resolveSenderTerminal({ create: false }),
+});
+
 // versionGte / parseSemver live in lib/runtime-guard.mjs (unit-tested).
 
 
@@ -1050,15 +1065,22 @@ function orcaBinary() {
 // --- CLI transport: runOrcaCli contract from orca_terminal.mjs --------------
 // Never throws on non-zero exit; failed spawn is spawnError (error.code string),
 // CLI exit is a number. See docs/design.md#envelope-parsing-quirks.
-async function runOrca(args, { timeoutMs = DEFAULT_TIMEOUT_MS, cwd, signal = currentRequestSignal() } = {}) {
+async function runOrca(args, { timeoutMs = DEFAULT_TIMEOUT_MS, cwd, stdin, signal = currentRequestSignal() } = {}) {
   try {
-    const { stdout, stderr } = await execFile(orcaBinary(), args, {
+    const proc = execFile(orcaBinary(), args, {
       timeout: Math.min(timeoutMs, MAX_TIMEOUT_MS),
       maxBuffer: MAX_BUFFER,
       cwd: cwd || process.env.HOME,
       ...(signal ? { signal } : {}),
       ...(ORCA_CHILD_ENV ? { env: ORCA_CHILD_ENV } : {}),
     });
+    let pipeError = false;
+    if (stdin != null && proc.child.stdin) {
+      proc.child.stdin.on('error', () => { pipeError = true; });
+      proc.child.stdin.end(stdin, 'utf8');
+    }
+    const { stdout, stderr } = await proc;
+    if (pipeError) return { code: null, stdout: '', stderr: '', spawnError: 'stdin_failed' };
     return { code: 0, stdout: stdout || '', stderr: stderr || '' };
   } catch (error) {
     if (typeof error?.code === 'string') {
@@ -1623,7 +1645,7 @@ async function withSender(argv) {
   return injectSenderArgv(argv, sender.handle);
 }
 
-async function runJson(argv, { timeoutMs, cwd, injectSender = true } = {}) {
+async function runJson(argv, { timeoutMs, cwd, stdin, injectSender = true } = {}) {
   let finalArgv = argv;
   if (injectSender && Array.isArray(argv) && argv[0] === 'orchestration') {
     try {
@@ -1645,7 +1667,7 @@ async function runJson(argv, { timeoutMs, cwd, injectSender = true } = {}) {
       }
     }
   }
-  const run = await runOrca(finalArgv, { timeoutMs, cwd });
+  const run = await runOrca(finalArgv, { timeoutMs, cwd, stdin });
   return describeRun(run, true);
 }
 
@@ -2356,9 +2378,14 @@ async function dispatchWorker(args = {}) {
     }
   }
 
-  // Skip only if ORCA_BRIDGE_INJECT_RECOVERY=0
+  // Bind the first observed identity before any optional recovery or intervening reset.
+  const retention = args.keepOpen === true && !isolated && !SENDER_SHARED && !workerCapability
+    ? await retained.capture({ runId, dispatchId, taskId, terminalHandle: handle }, senderCaches.get(currentClientKey())?.handle)
+    : null;
+
+  // Never re-inject a retained brief into a potentially changed conversation.
   let injectRecovery = { recovered: false, landed: true, probes: [], skipped: false };
-  if (process.env.ORCA_BRIDGE_INJECT_RECOVERY === '0') {
+  if (args.keepOpen === true || process.env.ORCA_BRIDGE_INJECT_RECOVERY === '0') {
     injectRecovery = { recovered: false, landed: null, probes: [], skipped: true };
   } else {
     try {
@@ -2402,6 +2429,8 @@ async function dispatchWorker(args = {}) {
     worktree: worktreePath || null,
     name: name || null,
     extra: {
+      ...(args.launchKey ? { launchKey: args.launchKey } : {}),
+      ...(args.keepOpen === true ? { keepOpen: true, ...retention } : {}),
       workerIsolation: isolationPlan.mode === 'isolated-command',
       workerCapabilityMinted: Boolean(workerCapability),
     },
@@ -2414,6 +2443,10 @@ async function dispatchWorker(args = {}) {
     run_id: runId,
     task_id: taskId,
     dispatch_id: dispatchId || null,
+    ...(args.keepOpen === true ? {
+      follow_up_capable: Boolean(retention && ownershipBind.durable),
+      conversation_id: retention && ownershipBind.durable ? dispatchId : null,
+    } : {}),
     agent,
     worktree_mode: worktree,
     name: name || null,
@@ -2445,8 +2478,9 @@ async function dispatchWorker(args = {}) {
     worker_capability_file: workerCapFile,
     next: {
       action: 'await',
-      detail:
-        `Poll: orca { action:"await", runId, waitMs:${AWAIT_WINDOW.maxMs} }. Empty/timeout = continue. ` +
+      detail: args.keepOpen === true
+        ? 'Await this Run and report the outcome. Leave the worker open between turns.'
+        : `Poll: orca { action:"await", runId, waitMs:${AWAIT_WINDOW.maxMs} }. Empty/timeout = continue. ` +
         'worker_done -> orca { action:"release", dispatchId, terminalHandle }. ' +
         'If inject_recovered=true, prompt was re-sent via terminal send --text … --enter plus a following empty --enter (Grok TUI draft buffer). ' +
         'Stuck TUI: terminal send --interrupt on the worker handle.',
@@ -2468,9 +2502,16 @@ async function awaitDispatch(args = {}) {
   const waitMs = Math.min(Math.max(args.wait_ms ?? AWAIT_WINDOW.defaultMs, 0), AWAIT_WINDOW.maxMs);
   const types = String(args.types || DEFAULT_WAIT_TYPES).trim() || DEFAULT_WAIT_TYPES;
 
+  const runRows = dispatchRegistry.list({ clientKey: currentClientKey() })
+    .filter(r => r.clientKey === currentClientKey() && r.runId === runId);
+  const retainedRun = runRows.some(r => r.keepOpen);
+
   // Pin first — check --terminal and run-use --from must be the same durable handle.
   // NAS-248 P0 #4: do NOT registerOwnedDispatch on await — reads never claim ownership.
-  const sender = await resolveSenderTerminal();
+  const sender = await resolveSenderTerminal({ create: !retainedRun });
+  if (retainedRun && (!sender?.handle || runRows.some(r => r.senderHandle && r.senderHandle !== sender.handle))) {
+    return { ok: false, error: 'sender_changed' };
+  }
 
   /**
    * run-use bumps consumer_generation. Do not call it while consuming a
@@ -2495,7 +2536,7 @@ async function awaitDispatch(args = {}) {
   // A caller that cancelled before its read started gets nothing started:
   // no run-use (it would move the binding), no consuming read.
   if (currentCallerCancelled()) throw requestCancelledError();
-  if (!bindPlan.runUse) {
+  if (retainedRun || !bindPlan.runUse) {
     runUseSkipped = true;
   } else {
     await bindRun();
@@ -2504,6 +2545,8 @@ async function awaitDispatch(args = {}) {
 
   function buildCheckArgv(ackId) {
     const argv = ['orchestration', 'check', '--run', runId, '--json'];
+    if (retainedRun) argv.push('--full', '--environment', 'local');
+    if (retainedRun && args.all === true) return [...argv, '--all'];
     if (ackId) argv.push('--ack', String(ackId));
     if (args.peek) argv.push('--peek');
     if (types) argv.push('--types', types);
@@ -2513,6 +2556,10 @@ async function awaitDispatch(args = {}) {
 
   let described = await runJson(buildCheckArgv(ack), { timeoutMs: waitMs + 30_000 });
   let env = described.envelope || {};
+  // Never force a new binding over a different consumer of a retained Run.
+  if (retainedRun && (!described.ok || !env.ok || (env.result?.runId && env.result.runId !== runId))) {
+    return { ok: false, error: env.error?.code === 'consumer_fenced' ? 'consumer_fenced' : 'check_failed' };
+  }
   let fence =
     env.error?.code === 'consumer_fenced' ||
     /consumer_fenced|not run_|fenced consumer|no longer bound/i.test(
@@ -2640,8 +2687,9 @@ async function awaitDispatch(args = {}) {
   const rawMessages = res.messages || [];
   const deliveryId = pick(res, 'deliveryId', 'delivery_id');
   const owned = ownershipFor(currentClientKey()).dispatches;
+  const scoped = retainedRun ? retainedMessages(rawMessages, runRows, runId) : rawMessages;
   const { own: messages, foreign: foreignMessages, filtered } = partitionMailbox(
-    rawMessages,
+    scoped,
     owned,
     pick,
   );
@@ -2712,7 +2760,9 @@ async function awaitDispatch(args = {}) {
     hasDispatch: Boolean(primaryEntry) || owned.size > 0,
   });
 
+  const completed = dispatchRegistry.get(summary.worker_done?.dispatchId);
   let next = nextStepForAwait(summary, {
+    keepOpen: completed?.clientKey === ck && completed.keepOpen === true,
     timedOut: effectiveTimedOut,
     deliveryId,
     livenessInfo: empty ? livenessInfo : null,
@@ -2741,11 +2791,12 @@ async function awaitDispatch(args = {}) {
   // Surface dispatch status + redacted transcript snippets via resources.
   // NAS-248 P0 #4: never bind/claim clientKey here. Only update rows already
   // owned by this client (partitionMailbox is fail-closed; this is defense in depth).
+  let receiptWarning = false;
   for (const m of messages) {
     const did =
       pick(m, 'dispatchId', 'dispatch_id') ||
       pick(m?.payload || {}, 'dispatchId', 'dispatch_id') ||
-      summary.worker_done?.dispatchId ||
+      (!retainedRun && summary.worker_done?.dispatchId) ||
       null;
     if (!did) continue;
     const didStr = String(did);
@@ -2754,6 +2805,15 @@ async function awaitDispatch(args = {}) {
     // No claim-on-read for unbound or foreign ids.
     if (!existing?.clientKey || String(existing.clientKey) !== ck) continue;
     const t = msgType(m);
+    if (existing.conversationId && t === 'worker_done' && !args.peek) {
+      const event = summarizeMessages([m]);
+      if (event.status === 'worker_done') {
+        try {
+          const saved = await turnStore.accept(ck, didStr, event.worker_done.taskId, event.worker_done.outcome);
+          if (!saved) receiptWarning = true;
+        } catch { receiptWarning = true; }
+      }
+    }
     dispatchRegistry.upsert(didStr, {
       status:
         t === 'worker_done' && (summary.status === 'fake_worker_done' || summary.status === REJECTED_WORKER_DONE)
@@ -2814,7 +2874,8 @@ async function awaitDispatch(args = {}) {
     window_ms: waitMs,
     timedOut: effectiveTimedOut,
     deliveryId: deliveryId || null,
-    count: typeof res.count === 'number' ? res.count : messages.length,
+    count: retainedRun ? messages.length : (typeof res.count === 'number' ? res.count : messages.length),
+    ...(receiptWarning ? { receipt_warning: 'Report received, but continuation could not be verified.' } : {}),
     summary,
     next,
     // NAS-240 liveness signal (always present so clients need not special-case).
@@ -2825,8 +2886,8 @@ async function awaitDispatch(args = {}) {
     livenessReason: livenessInfo.reason,
     terminalProbe: terminalProbe || undefined,
     messages,
-    foreign_messages: foreignMessages.length ? foreignMessages : undefined,
-    foreign_filtered: filtered || undefined,
+    foreign_messages: !retainedRun && foreignMessages.length ? foreignMessages : undefined,
+    foreign_filtered: filtered || scoped.length !== rawMessages.length || undefined,
     client_key: currentClientKey(),
     sender_handle: sender.handle,
     run_use_skipped: runUseSkipped || undefined,
@@ -2854,7 +2915,10 @@ async function releaseWorker(args = {}) {
   const result = await executeReleaseWorker(args, {
     clientKey: currentClientKey(),
     ownershipDeps,
-    runJson,
+    recheckRetained: args.recheckRetained,
+    runJson: args.recheckRetained
+      ? (argv, opts) => runJson([...argv, '--environment', 'local'], opts)
+      : runJson,
     envOk,
     pick,
     releaseRefusesCoordinator,
@@ -2911,6 +2975,7 @@ async function releaseWorker(args = {}) {
 // action:
 //   health   — bridge version + orca status + version gate
 //   dispatch — supervised worker start (worker_done path; auto worker_done contract)
+//   session_status / message / follow_up — retained terminal conversations
 //   await    — one check window (poll until worker_done); empty/timeout = re-call
 //   release  — worker-release OR terminal close (inject path; dispatch_not_found is OK)
 //   guide    — coordinator discipline (waves, brief, devices) — replaces long system prompts
@@ -2938,11 +3003,17 @@ const TOOLS = [
         },
         timeoutMs: { type: 'number', description: 'CLI exec timeout ms' },
         cwd: { type: 'string', description: 'CLI working directory' },
+        // Retained conversations
+        keepOpen: { type: 'boolean', description: 'Opt into a retained terminal on dispatch.' },
+        conversationId: { type: 'string', description: 'Stable first dispatch id for session_status.' },
+        requestId: { type: 'string', description: 'Stable retry key for an instruction.', pattern: '^[A-Za-z0-9_-]{1,128}$' },
+        kind: { type: 'string', enum: ['question', 'guidance'] },
+        body: { type: 'string', description: 'Message to the active worker.' },
         // dispatch
         spec: {
           type: 'string',
           description:
-            'For dispatch: full worker brief (goal, DoD, non-goals, issue id). ' +
+            'For dispatch or follow_up: full worker brief (goal, DoD, non-goals, issue id). ' +
             'worker_done contract is auto-appended by the bridge.',
         },
         objective: { type: 'string', description: 'For dispatch: short run objective (defaults to spec head)' },
@@ -2963,11 +3034,11 @@ const TOOLS = [
           type: 'string',
           description: 'Run id: omit on first dispatch of a wave; pass same runId for more workers / await / check',
         },
-        dispatchId: { type: 'string', description: 'For release: dispatch id from dispatch or worker_done' },
+        dispatchId: { type: 'string', description: 'Latest assignment id for follow_up, message or release' },
         terminalHandle: {
           type: 'string',
           description:
-            'For release (inject path): terminal_handle from dispatch. Preferred cleanup = terminal close --terminal <handle> --json (no --tab).',
+            'For release: terminal_handle from dispatch. Retained workers require the latest dispatchId.',
         },
         taskId: { type: 'string', description: 'Optional task id for dispatch-show lookup on release' },
         // await / check
@@ -2978,7 +3049,7 @@ const TOOLS = [
         ack: { type: 'string', description: 'Prior deliveryId to ack on next await/check' },
         types: { type: 'string', description: `Message types; default ${DEFAULT_WAIT_TYPES}` },
         peek: { type: 'boolean', description: 'Peek without consuming' },
-        all: { type: 'boolean', description: 'For check: all messages' },
+        all: { type: 'boolean', description: 'Check or retained await: retrieve recent history without consuming new mail' },
         verbose: {
           type: 'boolean',
           description:
@@ -3086,7 +3157,7 @@ async function healthPayload({ verbose = false } = {}) {
       workerUid: workerIsolationHealth(WORKER_ISOLATION),
     },
     hindsightTarget: HINDSIGHT_URL.href,
-    actions: ['health', 'dispatch', 'await', 'release', 'guide', 'check', 'cli', 'orch', 'memory'],
+    actions: ['health', 'dispatch', 'session_status', 'message', 'follow_up', 'await', 'release', 'guide', 'check', 'cli', 'orch', 'memory'],
     hsOrch: hsOrchHealth(HS_ORCH_CONFIG),
     toolsets: TOOLSET_GATE.snapshot(),
     actionAnnotations: ACTION_ANNOTATIONS,
@@ -3105,7 +3176,7 @@ async function healthPayload({ verbose = false } = {}) {
     coordinator: {
       stop_if_version_below: MIN_BRIDGE_VERSION,
       versionOk,
-      flow: 'dispatch → await(≤45s)×N [honor liveness] → worker_done → release(+terminalHandle) → read-only',
+      flow: 'dispatch → await(≤45s)×N [honor liveness] → worker_done → report if retained, otherwise release(+terminalHandle) → read-only',
       on_question:
         'orca{action:"cli",args:["orchestration","reply","--id","<id>","--body","<answer>","--json"]} then await+ack',
       prefer_status_over_next: true,
@@ -3161,6 +3232,32 @@ async function settleBindings(clientKey, signal) {
   }
 }
 
+async function retainedRunAccess(runId, clientKey, op) {
+  const current = dispatchRegistry.list().filter(r => r.runId === runId);
+  const local = current.filter(r => r.keepOpen);
+  // A failed signer must not strand ordinary workers launched by this process.
+  const onStoreFailure = !local.length && current.some(r => r.clientKey === clientKey && r.source !== 'persisted')
+    ? null : { ok: false, error: 'ownership_unavailable' };
+  // A sibling process may have enrolled a worker since this bridge started.
+  const signer = signerFor(OWNERSHIP_STORE);
+  if (fs.existsSync(OWNERSHIP_STORE)) {
+    if (!signer) return onStoreFailure;
+    const res = await readSignedJsonFile(OWNERSHIP_STORE, signer);
+    if (res.ok) {
+      const rows = res.payload?.bindings ?? res.payload;
+      if (!Array.isArray(rows)) return onStoreFailure;
+      if (rows.some(r => r?.keepOpen && r.runId === runId &&
+          (r.clientKey !== clientKey || !local.some(l => l.dispatchId === r.dispatchId)))) {
+        return { ok: false, error: 'session_unavailable' };
+      }
+    } else return onStoreFailure;
+  }
+  if (!local.length) return null;
+  if (local.some(r => r.clientKey !== clientKey)) return { ok: false, error: 'session_unavailable' };
+  if (op === 'check') return { ok: false, error: 'use_await', next: { action: 'await', runId } };
+  return null;
+}
+
 async function callTool(name, args = {}) {
   const a = pickArgs(args);
   let op = TOOL_ALIASES[name] || name;
@@ -3169,6 +3266,7 @@ async function callTool(name, args = {}) {
   if (op === 'orca') {
     const action = String(a.action || '').trim().toLowerCase();
     if (action === 'health' || action === 'bridge_health') op = 'health';
+    else if (['session_status', 'message', 'follow_up'].includes(action)) op = action;
     else if (action === 'dispatch' || action === 'dispatch_worker') op = 'dispatch';
     else if (action === 'await' || action === 'awaitdispatch' || action === 'await_dispatch') op = 'await';
     else if (action === 'release' || action === 'release_worker') op = 'release';
@@ -3182,7 +3280,7 @@ async function callTool(name, args = {}) {
       else if (!action) op = 'health';
       else op = 'cli';
     } else {
-      throw new Error(`unknown action "${a.action}". Use health|dispatch|await|release|guide|check|cli|orch|memory`);
+      throw new Error(`unknown action "${a.action}". Use health|dispatch|session_status|message|follow_up|await|release|guide|check|cli|orch|memory`);
     }
   }
   // Capability toolset gate (after action resolve, before orch lock).
@@ -3197,11 +3295,13 @@ async function callTool(name, args = {}) {
 
   // Serialize orch mutations per client so parallel dispatch/await of the same
   // coordinator cannot rebind its own sender mid-flight (mechanism A′).
-  const needsOrchLock = op === 'dispatch' || op === 'await' || op === 'release' || op === 'check' || op === 'orch'
+  const needsOrchLock = ['follow_up', 'message', 'dispatch', 'await', 'release', 'check', 'orch'].includes(op)
     || (op === 'cli' && Array.isArray(a.args) && a.args[0] === 'orchestration');
   if (needsOrchLock) {
     const clientKey = currentClientKey();
     const signal = currentRequestSignal();
+    // Gate before resolving a sender, calling run-use or touching a consuming mailbox.
+    const runId = String(a.runId || '').trim();
     if (op === 'await' || op === 'check') {
       // A consuming call that has started runs to completion (its CLI child is
       // not killed: newer Orca marks a returned batch handled), and a batch
@@ -3209,6 +3309,14 @@ async function callTool(name, args = {}) {
       return withClientOrchLock(clientKey, async () => {
         if (signal?.aborted) throw requestCancelledError(); // never started: nothing consumed
         await settleBindings(clientKey, signal);
+        if (runId) {
+          const rejection = await retainedRunAccess(runId, clientKey, op);
+          if (rejection) return rejection;
+          if (op === 'await' && a.all === true && dispatchRegistry.list().some(r => r.runId === runId && r.keepOpen)) {
+            if (a.ack || a.peek) return { ok: false, error: 'invalid_history_request' };
+            return callToolUnlocked(op, a);
+          }
+        }
         return mailboxCallWithRedelivery(op, a, clientKey, signal);
       });
     }
@@ -3221,6 +3329,11 @@ async function callTool(name, args = {}) {
     return withClientOrchLock(clientKey, async () => {
       if (signal?.aborted) throw requestCancelledError();
       await settleBindings(clientKey, signal);
+      if (runId && op === 'dispatch') {
+        const rejection = await retainedRunAccess(runId, clientKey, op);
+        if (rejection) return rejection;
+        if (signal?.aborted) throw requestCancelledError();
+      }
       return runDetachedFromCancel(() => callToolUnlocked(op, a));
     });
   }
@@ -3282,7 +3395,8 @@ async function resolveMailboxKey(op, clientKey, a) {
   if (!mailboxKey(op, clientKey, a)) return { key: null }; // not keyable: no sender lookup
   let sender;
   try {
-    sender = await resolveSenderTerminal();
+    const retainedRun = dispatchRegistry.list().some(r => r.keepOpen && r.runId === String(a.runId || '').trim());
+    sender = await resolveSenderTerminal({ create: !retainedRun });
   } catch (e) {
     if (e?.name === 'AbortError') throw e;
     return { key: null, error: await noSenderForMailbox(op, e) };
@@ -3624,8 +3738,16 @@ async function callToolUnlocked(op, a) {
 
   if (op === 'orch' || op === 'hs') return hsOrchCall(op, a);
 
+  if (op === 'session_status') return retained.status(currentClientKey(), a);
+  if (op === 'follow_up' || op === 'message') {
+    if (SENDER_SHARED || WORKER_ISOLATION.enabled) return { ok: false, error: 'session_unavailable' };
+    return retained.turn(currentClientKey(), a);
+  }
+
   if (op === 'dispatch') {
-    return dispatchWorker({
+    if (a.keepOpen !== undefined && typeof a.keepOpen !== 'boolean') return { ok: false, error: 'invalid_request' };
+    return turnStore.dispatch(currentClientKey(), a.requestId, {
+      keepOpen: a.keepOpen,
       spec: a.spec,
       objective: a.objective,
       agent: a.agent,
@@ -3635,11 +3757,12 @@ async function callToolUnlocked(op, a) {
       run_id: a.runId,
       setup: a.setup,
       base_branch: a.baseBranch,
-    });
+    }, dispatchWorker);
   }
 
   if (op === 'await') {
     return awaitDispatch({
+      all: a.all,
       run_id: a.runId,
       wait_ms: a.waitMs,
       ack: a.ack,
@@ -3649,11 +3772,19 @@ async function callToolUnlocked(op, a) {
   }
 
   if (op === 'release') {
-    return releaseWorker({
-      dispatch_id: a.dispatchId,
-      terminal_handle: a.terminalHandle || a.terminal_handle || a.handle,
-      task_id: a.taskId || a.task_id,
-    });
+    const handle = a.terminalHandle || a.terminal_handle || a.handle;
+    const id = String(a.dispatchId || '').trim();
+    const row = dispatchRegistry.get(id);
+    const protectedHandle = handle && dispatchRegistry.list().some(r =>
+      r.keepOpen && r.terminalHandle === String(handle).trim());
+    if (row?.keepOpen || protectedHandle) {
+      if (!row?.keepOpen || (handle && row.terminalHandle !== handle) || SENDER_SHARED ||
+          WORKER_ISOLATION.enabled) return { ok: false, error: 'session_unavailable' };
+      // The signed claim proves this is the latest dispatch on the shared handle.
+      return retained.turn(currentClientKey(), { action: 'release', dispatchId: id },
+        recheckRetained => releaseWorker({ dispatch_id: id, recheckRetained }));
+    }
+    return releaseWorker({ dispatch_id: a.dispatchId, terminal_handle: handle, task_id: a.taskId || a.task_id });
   }
 
   if (op === 'check') {
@@ -3815,7 +3946,7 @@ async function handleRpc(msg, { sessionId } = {}) {
           serverInfo: { name: 'orca-bridge', version: VERSION },
           instructions:
             'orca-bridge v' + VERSION + ' (min ' + MIN_BRIDGE_VERSION + '). Single tool `orca` + action. ' +
-            `Workers: dispatch → await(waitMs:${AWAIT_WINDOW.maxMs})×N → worker_done → release(dispatchId,terminalHandle). ` +
+            `Workers: dispatch → await(waitMs:${AWAIT_WINDOW.maxMs})×N → worker_done → report (keepOpen) or release(dispatchId,terminalHandle). ` +
             'Runtime/version self-checked lazily on dispatch/await/release (errors include code+recovery). ' +
             'Empty await carries liveness active|idle|stalled|unknown — re-call while active/idle; stalled → diagnose (peek/ping/release+report). ' +
             'question → cli orchestration reply then await+ack. Prefer summary.status over next.action; honor liveness on empty. ' +

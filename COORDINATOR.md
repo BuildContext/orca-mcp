@@ -9,10 +9,23 @@ Bridge ≥ 0.2.9 returns the same structure via `action=guide`.
 ## Supervised flow
 
 ```text
-dispatch → await(≤45s)×N [honor liveness] → worker_done → release(dispatchId, terminalHandle) → read-only
+dispatch → await(≤45s)×N [honor liveness] → worker_done → report if retained, otherwise release(dispatchId, terminalHandle) → read-only
 ```
 
 Optional diagnostics (compact default: version, versionOk, statusProbe.ok, defaultRepo, next). Pass verbose:true for full statusProbe/actionAnnotations. Not required before each wave — dispatch/await/release self-diagnose runtime/version failures.
+
+### Retained conversations
+
+- Opt in with keepOpen:true on dispatch. Save conversation_id and the latest run_id, task_id and dispatch_id.
+- Use session_status {conversationId} for the latest progress note and activity. A snapshot cannot prove completion.
+- To recover recent reports, use await with runId and all:true alone. Match the latest task and dispatch IDs.
+- Use await {runId,types:"worker_done,escalation,question,status"} and process all messages in order.
+- Use message {dispatchId,requestId,kind,body} for an active question or guidance. A busy worker can refuse.
+- After an accepted worker_done and an idle agent, use follow_up {dispatchId,requestId,spec}. Repeat with the latest IDs.
+- Keep requestId and content identical on retries. On delivery_uncertain reconcile in Orca. Never automatically redispatch.
+- Leave retained terminals open on completion or stall. Only release the latest dispatch on explicit request.
+
+### Ordinary worker lifecycle
 
 | await `summary.status` | Action |
 |------------------------|--------|
@@ -20,7 +33,7 @@ Optional diagnostics (compact default: version, versionOk, statusProbe.ok, defau
 | empty + liveness=stalled | `check --peek` → optional ping → `release` + report owner (**stop-condition**) |
 | question | `cli` → `orchestration reply --id … --body … --json`, then `await` + `ack` |
 | escalation | `cli` → `orchestration reply` (bridge dual-routes onto `dispatch:<id>`), then `await` + `ack`; prefer `orchestration ask` for back-and-forth |
-| worker_done | `release` with `dispatchId` + worker `terminalHandle`; outcome = body + filesModified |
+| worker_done | Report the outcome, body and filesModified. Keep retained workers open. Otherwise use `release` with `dispatchId` and `terminalHandle`. |
 | fake_worker_done | Template/placeholder `worker_done` rejected — do **not** release as success; diagnose the tab |
 | rejected_worker_done | Runtime rejected `worker_done` (`_orcaLifecycleRejection`) — do **not** treat as success; original body stays on `summary.worker_done.body` |
 
@@ -95,6 +108,6 @@ coordinator sender from `health`.
 ## Post-done read-only
 
 After `worker_done` the coordinator may inspect: git status/diff/log, grep, files.
-Patches / commits / package installs / fixes → **new dispatch** (flow step 4).
+Further changes require an authorized new assignment. Use `follow_up` on a retained session or start another worker.
 Close any raw terminals you opened immediately after reading.
 <!-- END GENERATED: coordinator-discipline -->

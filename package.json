@@ -43,6 +43,9 @@
   "files": [
     "server.mjs",
     "lib/audit.mjs",
+    "lib/retained-state.mjs",
+    "lib/retained-worker.mjs",
+    "lib/session-status.mjs",
     "lib/cli-policy.mjs",
     "lib/coordinator-doctrine.mjs",
     "lib/await-lifecycle.mjs",
