@@ -101,6 +101,25 @@ already-typed compose. Then `ensureInjectLanded`:
 Disable with `ORCA_BRIDGE_INJECT_RECOVERY=0`. Settle window:
 `ORCA_BRIDGE_INJECT_SETTLE_MS` (default 10s).
 
+### Continuing a retained worker
+
+The first dispatch ID is the stable conversation ID. Every successor links
+to its immediate parent. Only the latest dispatch can start another turn.
+An optional launch request ID is scoped to the authenticated client. Per-turn
+request IDs are scoped to the dispatch and action. The signed ownership file
+holds a claim before each mutation. A successful child binding supplies the
+receipt, so retrying a request after a restart can return the same IDs.
+
+The initial launch keeps the inject path and skips prompt reinjection.
+The retained await path requests full message envelopes to preserve sender
+and reply correlation. It records accepted outcomes against the signed
+binding. A later turn uses local `worker-start` with the original sender and
+Run, the explicit terminal, `--keep-open` and a brief on stdin. There is no
+provider selection or workspace setup during continuation. Active questions
+and guidance use immediate dispatch mail with the body on stdin. Raw CLI
+allowlists are unchanged. Missing or deferred receipts are inconclusive.
+Status snapshots never consume mail or claim an unknown dispatch.
+
 ### Release after inject-path `worker_done`
 
 On the inject path the Dispatch is already **completed** when `worker_done`
