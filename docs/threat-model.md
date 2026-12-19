@@ -87,6 +87,12 @@ Authenticated callers can start agents, create worktrees and interact with termi
 **Mitigations today:** `terminal send` is an **admin**-tier CLI prefix; release refuses coordinator handles (`releaseRefusesCoordinator`); multi-coord mailbox partitioning; doctrine tells coordinators to use worker handles from dispatch.  
 **Not mitigated:** The default toolsets include admin. Even an owned terminal can run sensitive commands under the host account.
 
+### Tool approvals
+
+Client approval rules and MCP annotations guide the client. The server still enforces its configured toolsets, CLI policy and ownership checks for every mode. In `both`, clients that approve `orca` or permit legacy aliases can reach operations outside their named grants. Use `split` to reject direct calls to those alternate routes. All clients on that bridge share the same tool surface.
+
+Review grants individually. Dispatch can start a worker with access to files and programs. The CLI can perform several kinds of operation within its allowed command set. Both `check` and `await` can acknowledge deliveries. Even a status-only bridge can advertise `orca_cli` for allowed reads and `orca_memory` when configured.
+
 ### Optional host commands
 
 Enabling `orch` or `memory` lets callers invoke an operator-selected executable. Review the program, its configuration and its working directory before enabling it. The bridge filters environment variables and validates arguments. The program still runs with the bridge account's privileges. Even the `status` tier can invoke `memory sync-run` when enabled.
