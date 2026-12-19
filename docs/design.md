@@ -222,7 +222,13 @@ the auth mechanism itself. DCR (`/register`) accepts any public client.
 
 ## MCP tool surface
 
-Some clients expose only one tool. The bridge routes each `orca` call by its `action` field. Both transports share the [toolset checks](../lib/toolsets.mjs) and the default CLI allowlist.
+Some clients expose only one tool. The default `unified` mode preserves the `orca` descriptor, action aliases and implicit calls. An empty call checks health and a nonempty `args` array without an action selects the CLI.
+
+For clients that grant permissions by tool name, [tool-mode.mjs](../lib/tool-mode.mjs) builds discovery and routing from the same operation list at startup. It selects fields from the unified schema and derives hints from the action annotations. Toolsets and configured host commands determine which named tools appear. The CLI spans tiers, so the bridge checks each argument list at call time.
+
+In `split`, only discovered names resolve. In `both`, the bridge also accepts the unified tool and historical aliases. The existing `orca_check` alias appears once and keeps ignoring extra fields in `both`. It always runs `check`. In `split` it follows the same argument rules as other named tools.
+
+Both transports use the resolved operation for [toolset checks](../lib/toolsets.mjs), execution, structured results and audit. For example, `orca_memory` resolves to `hs`. Mailbox locks and redelivery keys use the same operation across modes.
 
 `cli` passes arguments directly to the Orca executable. The optional `orch` and `memory` actions validate commands separately in [hs-orch.mjs](../lib/hs-orch.mjs) and run executables configured by the operator.
 

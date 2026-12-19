@@ -11,7 +11,7 @@
 
 </div>
 
-**`orca-mcp`** gives your MCP client one tool to run coding agents in separate [Orca](https://github.com/stablyai/orca) worktrees, answer questions and collect results. It runs alongside Orca over stdio or Streamable HTTP with zero runtime npm dependencies.
+**`orca-mcp`** lets your MCP client run coding agents in separate [Orca](https://github.com/stablyai/orca) worktrees, answer questions and collect results. It runs alongside Orca over stdio or Streamable HTTP with zero runtime npm dependencies.
 
 > “Use Orca to run the tests in my-app and review the login changes in parallel. Give each agent its own worktree, summarize both reports and release the workers.”
 
@@ -106,7 +106,7 @@ Review the diff after release. For follow-up changes, dispatch a new task. The [
 
 ## Tools
 
-Choose an `action` on the `orca` tool. Both transports use the same arguments.
+By default, choose an `action` on the single `orca` tool. Both transports use the same arguments.
 
 | Action | What it does | Toolset |
 | --- | --- | --- |
@@ -121,6 +121,22 @@ Choose an `action` on the `orca` tool. Both transports use the same arguments.
 | `memory` (alias `hs`) | Query or sync memory with a configured host tool | `status` |
 
 `orch` and `memory` are off until you [configure their executables](https://github.com/BuildContext/orca-mcp/blob/main/docs/operations.md#host-commands). For `cli`, reads such as `worktree list` use `status`, replies and closing an owned terminal use `dispatch`, and `terminal send` requires `admin`. The bridge blocks unsupervised `worktree create --agent --prompt` calls.
+
+### Optional per-action tools
+
+If your client approves tools by name, set `ORCA_BRIDGE_TOOL_MODE` in the bridge environment. Existing clients need no changes.
+
+| Mode | Tools |
+| --- | --- |
+| `unified` (default) | Only `orca` appears in discovery. Existing calls and aliases keep working. |
+| `both` | `orca` appears first, followed by the available named tools. Existing calls still work. |
+| `split` | Only listed named tools work. The bridge rejects `orca` and unlisted aliases even on direct calls. |
+
+For example, `orca({"action":"health","verbose":true})` becomes `orca_health({"verbose":true})`. Use the same pattern for the other actions above. Use `orca_memory` for memory. Named tools use the fields shown in discovery and take no `action` argument.
+
+Start with `both` to migrate clients. **A standing approval for `orca` still covers every enabled action.** Remove that approval and use `split` when relying on separate prompts. A client could allow `orca_health` and `orca_guide`, ask before `orca_dispatch` and `orca_release`, and deny `orca_cli`. Review [server-side restrictions](https://github.com/BuildContext/orca-mcp/blob/main/docs/threat-model.md#tool-approvals) separately.
+
+After each change, restart the bridge, reconnect clients and refresh their tool lists. To roll back, unset the variable or set it to `unified`, then repeat those steps. No state migration is needed.
 
 ## Remote access
 

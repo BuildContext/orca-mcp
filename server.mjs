@@ -74,6 +74,7 @@ import {
   createCliPolicy,
   resolveCliPolicyConfig,
 } from './lib/cli-policy.mjs';
+import { createToolSurface, parseToolMode } from './lib/tool-mode.mjs';
 import { createToolsetGate } from './lib/toolsets.mjs';
 import {
   resolveHsOrchConfig,
@@ -153,7 +154,6 @@ import {
   rowsForAwaitRun,
   listMcpResources,
   readMcpResource,
-  resolveOrcaAction,
   redactValue,
 } from './lib/audit.mjs';
 import {
@@ -285,6 +285,7 @@ const SENDER_SHARED = process.env.ORCA_BRIDGE_SENDER_SHARED === '1';
 // ORCA_BRIDGE_TOOLSETS=status,dispatch  → restrict; --read-only → status only.
 // Precedence: --read-only > ORCA_BRIDGE_TOOLSETS > default-all.
 // ORCA_BRIDGE_CLI_ADMIN=1 unions admin into the enabled set (ignored under --read-only).
+const TOOL_MODE = parseToolMode(process.env.ORCA_BRIDGE_TOOL_MODE);
 const TOOLSET_GATE = createToolsetGate({ env: process.env, argv: process.argv });
 // NAS-255: dedicated worker uid (opt-in). Off by default — same-uid legacy.
 const WORKER_ISOLATION = resolveWorkerIsolationConfig(process.env);
@@ -2904,20 +2905,12 @@ async function releaseWorker(args = {}) {
 
 
 // --- MCP tools ---------------------------------------------------------------
-// Hyperagent custom MCP currently exports only ONE action from this server
-// (always mcp-orca__orca). So the entire control plane is multiplexed into the
-// single tool `orca` via `action`. Multi-name tools/list is useless for HA.
-//
-// action:
-//   health   — bridge version + orca status + version gate
-//   dispatch — supervised worker start (worker_done path; auto worker_done contract)
-//   await    — one check window (poll until worker_done); empty/timeout = re-call
-//   release  — worker-release OR terminal close (inject path; dispatch_not_found is OK)
-//   guide    — coordinator discipline (waves, brief, devices) — replaces long system prompts
-//   check    — raw orchestration check
-//   cli      — raw orca argv (handoff worktree create --agent --prompt REJECTED)
-const TOOLS = [
-  {
+// Keep the original descriptor intact for single-tool clients.
+const TOOL_SURFACE = createToolSurface({
+  mode: TOOL_MODE,
+  gate: TOOLSET_GATE,
+  hostConfig: HS_ORCH_CONFIG,
+  unified: {
     name: 'orca',
     description: buildToolDescription({ minVersion: MIN_BRIDGE_VERSION }),
     annotations: { ...ORCA_TOOL_ANNOTATIONS },
@@ -2997,27 +2990,8 @@ const TOOLS = [
       },
       required: [],
     },
-
   },
-];
-
-// Legacy multi-tool names still route if a non-HA client calls them.
-const TOOL_ALIASES = {
-  orca: 'orca',
-  dispatch: 'dispatch',
-  dispatch_worker: 'dispatch',
-  awaitDispatch: 'await',
-  await_dispatch: 'await',
-  await: 'await',
-  release: 'release',
-  release_worker: 'release',
-  health: 'health',
-  bridge_health: 'health',
-  guide: 'guide',
-  coordinator: 'guide',
-  check: 'check',
-  orca_check: 'check',
-};
+});
 
 function pickArgs(args = {}) {
   const a = { ...args };
@@ -3161,30 +3135,8 @@ async function settleBindings(clientKey, signal) {
   }
 }
 
-async function callTool(name, args = {}) {
+async function callTool(op, args = {}) {
   const a = pickArgs(args);
-  let op = TOOL_ALIASES[name] || name;
-
-  // Single-tool multiplex: tool name is always `orca` for Hyperagent.
-  if (op === 'orca') {
-    const action = String(a.action || '').trim().toLowerCase();
-    if (action === 'health' || action === 'bridge_health') op = 'health';
-    else if (action === 'dispatch' || action === 'dispatch_worker') op = 'dispatch';
-    else if (action === 'await' || action === 'awaitdispatch' || action === 'await_dispatch') op = 'await';
-    else if (action === 'release' || action === 'release_worker') op = 'release';
-    else if (action === 'guide' || action === 'coordinator') op = 'guide';
-    else if (action === 'check' || action === 'orca_check') op = 'check';
-    else if (action === 'orch') op = 'orch';
-    else if (action === 'hs' || action === 'memory') op = 'hs';
-    else if (action === 'cli' || action === '') {
-      // default: raw CLI if args present, else health (so empty call still useful)
-      if (Array.isArray(a.args) && a.args.length) op = 'cli';
-      else if (!action) op = 'health';
-      else op = 'cli';
-    } else {
-      throw new Error(`unknown action "${a.action}". Use health|dispatch|await|release|guide|check|cli|orch|memory`);
-    }
-  }
   // Capability toolset gate (after action resolve, before orch lock).
   // Default-all is a no-op; restricted configs return structured toolset_denied.
   const toolsetDecision = TOOLSET_GATE.evaluate(
@@ -3814,7 +3766,7 @@ async function handleRpc(msg, { sessionId } = {}) {
           },
           serverInfo: { name: 'orca-bridge', version: VERSION },
           instructions:
-            'orca-bridge v' + VERSION + ' (min ' + MIN_BRIDGE_VERSION + '). Single tool `orca` + action. ' +
+            'orca-bridge v' + VERSION + ' (min ' + MIN_BRIDGE_VERSION + '). ' + TOOL_SURFACE.instructions +
             `Workers: dispatch → await(waitMs:${AWAIT_WINDOW.maxMs})×N → worker_done → release(dispatchId,terminalHandle). ` +
             'Runtime/version self-checked lazily on dispatch/await/release (errors include code+recovery). ' +
             'Empty await carries liveness active|idle|stalled|unknown — re-call while active/idle; stalled → diagnose (peek/ping/release+report). ' +
@@ -3833,7 +3785,7 @@ async function handleRpc(msg, { sessionId } = {}) {
       return { response: null, sessionId };
     }
     if (method === 'ping') return { response: rpcResult(id, {}), sessionId };
-    if (method === 'tools/list') return { response: rpcResult(id, { tools: TOOLS }), sessionId };
+    if (method === 'tools/list') return { response: rpcResult(id, { tools: TOOL_SURFACE.tools }), sessionId };
     if (method === 'resources/list') {
       const listed = listMcpResources({
         audit: auditLog,
@@ -3881,9 +3833,10 @@ async function handleRpc(msg, { sessionId } = {}) {
       const started = Date.now();
       const toolName = params?.name;
       const toolArgs = params?.arguments || {};
-      const action = resolveOrcaAction(toolName, toolArgs);
+      const { action, error } = TOOL_SURFACE.resolve(toolName, toolArgs);
       try {
-        const result = await callTool(toolName, toolArgs);
+        if (error) throw new Error(error);
+        const result = await callTool(action, toolArgs);
         const durationMs = Date.now() - started;
         const failedCode = isFailedToolResult(result)
           ? String(result.error?.code || result.code || result.stage || result.mode || 'ok:false')

@@ -22,6 +22,7 @@ Keep settings in the client environment or a private service file. [The example 
 | `ORCA_CLI_COMMAND` | both | Orca binary (Linux headless is often `orca-ide`) |
 | `ORCA_BRIDGE_DEFAULT_REPO` | both | Default `--repo` for `dispatch` (`path:…` / `name:…`). Also where the coordinator tab is created |
 | `ORCA_BRIDGE_DEFAULT_AGENT` | both | Default agent for `dispatch` (default `omp`) |
+| `ORCA_BRIDGE_TOOL_MODE` | both | [Tool names](../README.md#optional-per-action-tools) use `unified` by default. Set `both` or `split` to opt in. Empty and unknown values stop startup. |
 | `ORCA_BRIDGE_TOOLSETS` | both | Enables `status`, `dispatch` and `admin` by default |
 | `ORCA_BRIDGE_CLI_HARDENING` | both | Exact-form allowlist on `action=cli`, on by default. `0`/`false`/`off` = warn only |
 | `ORCA_BRIDGE_CLI_ADMIN` | both | `1` adds `admin` to the enabled toolsets (ignored with `--read-only`) |
@@ -49,7 +50,7 @@ Keep settings in the client environment or a private service file. [The example 
 | `ORCA_BRIDGE_ORCH_COORDINATOR` | both | `orca_session_id:<id>` passed to the commands as `ORCA_ORCH_COORDINATOR` |
 | `ORCA_BRIDGE_ORCH_GH_OWNERS` | both | Comma-separated GitHub owners `orch pr-loop` may target. Unset = `pr-loop` refused |
 
-`--stdio` selects local transport. HTTP is the default. `--version` prints the installed version. `--read-only` takes precedence over both toolset variables. An action outside the enabled set returns `toolset_denied`. Check `toolsets.enabled` in verbose health.
+`--stdio` selects local transport. HTTP is the default. `--version` prints the installed version. `--read-only` takes precedence over both toolset variables. The toolset gate returns `toolset_denied` for restricted actions. In `split` mode the bridge rejects unlisted names before reaching that gate. Check `toolsets.enabled` in verbose health.
 
 ## Host commands
 
@@ -68,7 +69,7 @@ Set the absolute path of a trusted wrapper to enable each integration. The bridg
 }
 ```
 
-- Inspect `hsOrch` in verbose health. `hs_orch_disabled` indicates a missing integration and `hs_orch_bad_input` indicates an invalid call. Clients with an older schema can use `args: ["<command>", "<params JSON>"]`.
+- Inspect `hsOrch` in verbose health. `hs_orch_disabled` indicates a missing integration and `hs_orch_bad_input` indicates an invalid call. Clients using the unified tool with an older schema can use `args: ["<command>", "<params JSON>"]`.
 - `start` binds the worker to the caller for `await` and `release`. `pr-loop` runs detached and requires an explicit GitHub owner list.
 - The child receives `ORCA_NODE`, the configured `ORCA_ORCH_DIR`, `ORCA_ORCH_RUNS_DIR` and `ORCA_ORCH_COORDINATOR`, plus `ORCH_FROM` and `ORCH_REPLY_TO` for commands that need a sender. The bridge strips `ORCA_BRIDGE_*` and common secret variable names. Supply toolkit-specific credentials in the wrapper.
 
