@@ -181,7 +181,7 @@ import {
   inferStoreId,
   adoptLegacySeqFloors,
 } from './lib/store-signer.mjs';
-import { executeReleaseWorker } from './lib/release-worker.mjs';
+import { dispatchIdForHandle, executeReleaseWorker } from './lib/release-worker.mjs';
 import { ackOutcomeOf, ackFailed } from './lib/ack-outcome.mjs';
 import { createOwnershipPersister } from './lib/ownership-persist.mjs';
 import {
@@ -681,6 +681,7 @@ const dispatchRegistry = createDispatchRegistry();
  * separate-uid store signer — unsigned/forged files are rejected on load.
  */
 const OWNERSHIP_STORE = path.join(AUDIT_DIR, 'dispatch-ownership.json');
+const readOwnership = () => readSignedJsonFile(OWNERSHIP_STORE, signerFor(OWNERSHIP_STORE), { readOnly: true });
 
 /**
  * Persist the rows this process just changed (a new binding, or an
@@ -691,6 +692,8 @@ const OWNERSHIP_STORE = path.join(AUDIT_DIR, 'dispatch-ownership.json');
  */
 const ownershipPersister = createOwnershipPersister({
   signerAvailable: () => Boolean(signerFor(OWNERSHIP_STORE)),
+  retentionDays: process.env.ORCA_BRIDGE_TOMBSTONE_DAYS,
+  read: readOwnership,
   merge: mergeOwnershipBindings,
   reconcile: (id, row) => reconcileOwnershipConflict(id, row),
   update: async (mutate) => {
@@ -702,8 +705,8 @@ const ownershipPersister = createOwnershipPersister({
 });
 
 /** @returns {Promise<{ ok: boolean, reason?: string, error?: string, conflicts: string[], durable: string[] }>} */
-function persistOwnershipBindings(changedRows) {
-  return ownershipPersister.persist(changedRows);
+function persistOwnershipBindings(changedRows, generation) {
+  return ownershipPersister.persist(changedRows, generation);
 }
 
 /** Live registry and ownership sets follow the durable row after a conflict. */
@@ -720,6 +723,11 @@ function reconcileOwnershipConflict(dispatchId, durableRow) {
       reg.workerHandles.delete(String(local.terminalHandle));
     }
     if (local.taskId && reg.tasks && !stillUses('taskId', local.taskId)) reg.tasks.delete(String(local.taskId));
+    if (local.runId && !stillUses('runId', local.runId)) reg.runs.delete(String(local.runId));
+  }
+  if (!durableRow || durableRow.status === 'released') {
+    dispatchRegistry.retire(id);
+    return;
   }
   if (durableRow?.clientKey) {
     dispatchRegistry.adoptDurableOwner(id, durableRow);
@@ -764,7 +772,7 @@ async function loadPersistedOwnership() {
         : [];
     let n = 0;
     for (const b of bindings) {
-      if (!b || typeof b !== 'object') continue;
+      if (!b || typeof b !== 'object' || b.status === 'released') continue;
       const dispatchId = b.dispatchId != null ? String(b.dispatchId).trim() : '';
       const clientKey = b.clientKey != null ? String(b.clientKey).trim() : '';
       if (!dispatchId || !clientKey) continue;
@@ -827,6 +835,9 @@ async function bindOwnedDispatch({
     registerOwnedDispatch({ runId, terminalHandle, taskId, clientKey: ck });
     return { ok: true, claimed: false };
   }
+  // Only a fresh CLI result gets to observe the current generation. Retries
+  // retain the original one, and release cannot recreate a pruned binding.
+  const generation = await ownershipPersister.generation();
   const bound = dispatchRegistry.bindOwner(id, {
     status,
     runId: runId || null,
@@ -853,7 +864,7 @@ async function bindOwnedDispatch({
     clientKey: ck,
   });
   const row = dispatchRegistry.listOwnershipBindings().find((b) => b.dispatchId === id);
-  const persisted = row ? await persistOwnershipBindings([row]) : { ok: false, conflicts: [], durable: [] };
+  const persisted = row ? await persistOwnershipBindings([row], generation) : { ok: false, conflicts: [], durable: [] };
   const conflict = persisted.conflicts.includes(id);
   return {
     ...bound,
@@ -868,7 +879,10 @@ async function persistReleaseTransition(dispatchId) {
   if (!id) return null;
   const row = dispatchRegistry.listOwnershipBindings().find((b) => b.dispatchId === id);
   if (!row || row.status !== 'released') return null;
-  return persistOwnershipBindings([{ ...row, releasedAt: row.releasedAt || new Date().toISOString() }]);
+  const result = await persistOwnershipBindings([{ ...row, releasedAt: row.releasedAt || new Date().toISOString() }]);
+  // A retry stays in the persister. A released tab must never confer live access.
+  if (!result.conflicts.includes(id)) reconcileOwnershipConflict(id, null);
+  return result;
 }
 
 /**
@@ -2431,7 +2445,7 @@ async function dispatchWorker(args = {}) {
       ? {
           ownership_durable: false,
           ownership_warning: ownershipBind.conflict
-            ? 'worker started, but the durable ownership store binds this dispatch to a different owner or terminal; this bridge follows that binding. Do not dispatch again.'
+            ? 'worker started, but ownership conflicts with a durable binding or a concurrent prune. Inspect the worker. Do not dispatch again.'
             : (ownershipBind.ok === false
               ? 'worker started, but the ownership bind was refused; release may need the dispatching client. Do not dispatch again.'
               : 'worker started; ownership is not durable yet (retried on the next ownership write). Release still works until this bridge restarts. Do not dispatch again.'),
@@ -2851,6 +2865,14 @@ async function releaseWorker(args = {}) {
     coordinatorHandles,
   };
   const releasedIds = new Set();
+  // A peer can have released (and even pruned) a binding we hydrated earlier.
+  // Do not let an old in-memory grant close a newly assigned terminal.
+  const target = String(args.dispatch_id || '').trim() ||
+    dispatchIdForHandle(String(args.terminal_handle || '').trim(), ownershipDeps);
+  const local = dispatchRegistry.get(target);
+  if (local?.clientKey === currentClientKey() && !await ownershipPersister.canRelease(local)) {
+    return { ok: false, error: 'binding_changed', code: 'binding_changed' };
+  }
   const result = await executeReleaseWorker(args, {
     clientKey: currentClientKey(),
     ownershipDeps,

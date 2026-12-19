@@ -114,6 +114,7 @@ Enabling `orch` or `memory` lets callers invoke an operator-selected executable.
 ### State and delivery guarantees
 
 - A Keychain signer commits its sequence counter after writing the signed envelope. Failed commits report `commit-incomplete`. Malformed counters and invalid signatures prevent writes. Concurrent writers merge changed rows under a file lock and preserve existing ownership on conflict.
+- Released ownership rows cannot grant access after restart. [Tombstone expiry](operations.md#released-dispatch-retention) fences delayed writes using a signed generation shared by all upgraded writers. This assumes fresh dispatch IDs from Orca. A release rechecks signed ownership before acting. That read cannot make a later terminal close atomic with activity in Orca.
 - A consuming `await` or `check` finishes once started. The bridge can replay a cancelled delivery on the next identical call, including after a failed stdio write. Mail is keyed by client, sender, run and message types. The store has expiry and size limits and falls back to memory when the directory is unsafe.
 - A cancelled `health` or non-consuming peek can stop its Orca process. Started mutations continue. Check the result before retrying a dispatch.
 

@@ -146,6 +146,7 @@ For a persistent service, follow the [macOS LaunchAgent](https://github.com/Buil
 - Use `ORCA_BRIDGE_TOOLSETS=status,dispatch` for supervised work. `--read-only` forces the `status` tier. Review any optional `memory` commands even in that mode.
 - Keep the CLI allowlist enabled. Restrict access to the bridge account, its configuration and its state directory.
 - Configure a [store signer](https://github.com/BuildContext/orca-mcp/blob/main/docs/operations.md#signed-state) to preserve sender and dispatch ownership across restarts.
+- Released dispatches leave [compact ownership records](docs/operations.md#released-dispatch-retention) for 30 days by default. Set `ORCA_BRIDGE_TOMBSTONE_DAYS=0` to keep them indefinitely. Upgrade all writers sharing a store together.
 
 [Threat model](https://github.com/BuildContext/orca-mcp/blob/main/docs/threat-model.md) · [Linux worker isolation](https://github.com/BuildContext/orca-mcp/blob/main/docs/runbooks/nas-255-worker-uid.md) · [Report a vulnerability](https://github.com/BuildContext/orca-mcp/blob/main/SECURITY.md)
 
