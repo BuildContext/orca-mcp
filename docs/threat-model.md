@@ -25,6 +25,31 @@ Authenticated callers can start agents, create worktrees and interact with termi
 | Inheritance | Full parent env, cwd conventions, and the same host user. A malicious or compromised MCP host that can launch the binary already has whatever it put in `env`. |
 | stdout | JSON-RPC only; logs go to **stderr** (avoids desktop-host protocol corruption). |
 
+### Retained workers
+
+A retained session can accept new instructions with all the privileges of
+the original agent. Only use it with trusted coordinators. The bridge binds the
+client, sender, Run, Task, Dispatch, local terminal, workspace, pane, process
+incarnation and Orca session. It rechecks the live identity before delivery.
+A status read returns selected fields and a bounded worker-supplied progress
+note. Treat notes, messages and reports as untrusted text that can contain
+sensitive information. Keep secrets out of briefs and progress notes.
+
+There is no atomic compare-and-send across the desktop and CLI. A person
+can type, change the session or close the pane between the final check and
+delivery. TUI idle is a runtime signal and cannot prove an empty draft.
+Coordinate manual handoff explicitly. The bridge does not restore closed
+sessions. The raw CLI policy is unchanged except that retained handles
+require explicit release by latest dispatch ID. Admin callers and people
+with host access can still control the underlying worker.
+
+Signed reservations coordinate processes sharing one ownership store.
+A lost response or a crash may leave a request unresolved. Reconcile it in
+Orca before starting new work. No automatic retry is made. Request hashes
+and receipts persist with ownership data, with no automatic expiry.
+Deleting or rolling back state loses replay protection. Run the same bridge
+version across processes sharing the store. Older binaries lack these guards.
+
 ### What sits outside the bridge
 
 - The Orca binary and its own authz to the user's projects
