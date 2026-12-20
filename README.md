@@ -137,7 +137,10 @@ Save the first `conversation_id`. Each accepted turn has a new `task_id` and
 ```
 
 The snapshot shows activity, liveness, human input, outcome and the worker's
-latest progress note. To observe checkpoints, ask the worker to post
+latest progress note. `liveness_reason` gives Orca's reason when liveness is
+not `live`. For example, `stale_status` means a worker went quiet after it
+finished, which is normal for an idle retained worker. `follow_up` checks
+readiness itself and refuses without effect if the worker is not ready. To observe checkpoints, ask the worker to post
 `orca orchestration task-update --note "Checking the parser" --json` at
 meaningful boundaries. Notes can be overwritten. For a required checkpoint,
 finish one assignment and start the next with `follow_up`.
